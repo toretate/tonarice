@@ -1,7 +1,7 @@
 import type { Memory } from '@mastra/memory';
 import { createMemoryIdentity } from './memory-store';
 import { createChatSessionTitle } from '../../utils/chat-session-title';
-import { getChatDatabasePath } from './chat-sequence';
+import { getChatDatabase } from './chat-sequence';
 import type { LearningMetadata } from './learning-jobs';
 
 export interface HistoryScope {
@@ -34,7 +34,7 @@ export async function appendMemoryTurn(memory: Memory, scope: HistoryScope, turn
 }) {
     const { resource, thread } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, scope.isSecret);
     const existing = await memory.getThreadById({ threadId: thread, resourceId: resource });
-    await getChatDatabasePath(memory);
+    await getChatDatabase(memory);
     if (!existing) {
         const now = new Date();
         await memory.saveThread({ thread: {
@@ -98,7 +98,7 @@ export async function deleteMemoryMessage(memory: Memory, scope: HistoryScope, m
     if (!messageId) return false;
     const messages = await listMemoryMessages(memory, scope);
     if (!messages.some(message => message.id === messageId)) return false;
-    await getChatDatabasePath(memory);
+    await getChatDatabase(memory);
     await memory.deleteMessages([messageId]);
     return true;
 }
@@ -108,7 +108,7 @@ export async function deleteMemoryThread(memory: Memory, scope: HistoryScope): P
     const { resource, thread } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, scope.isSecret);
     const owner = await memory.getThreadById({ threadId: thread, resourceId: resource });
     if (!owner || owner.resourceId !== resource) return false;
-    await getChatDatabasePath(memory);
+    await getChatDatabase(memory);
     await memory.deleteThread(thread);
     return true;
 }

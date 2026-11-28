@@ -1,20 +1,45 @@
-import Database from 'better-sqlite3';
 import { TABLE_MESSAGES, TABLE_THREADS } from '@mastra/core/storage';
 import type { Memory } from '@mastra/memory';
-import type { LibSQLStore } from '@mastra/libsql';
+import type { LibSQLStore, SqliteClient, SqliteTransaction, SqliteTransactionMode } from '@mastra/libsql';
 
-const adapters = new WeakMap<Memory, { storage: LibSQLStore; filename: string; initialized?: Promise<void> }>();
+export type ChatTransaction = SqliteTransaction & { executeMultiple?: (sql: string) => Promise<void> };
+export type ChatDatabase = SqliteClient & {
+    executeMultiple?: (sql: string) => Promise<void>;
+    transaction(mode?: SqliteTransactionMode): Promise<ChatTransaction>;
+};
 
-export function registerChatSequence(memory: Memory, storage: LibSQLStore, filename: string) {
-    adapters.set(memory, { storage, filename });
+const adapters = new WeakMap<Memory, { storage: LibSQLStore; client: ChatDatabase; initialized?: Promise<void> }>();
+
+export function registerChatSequence(memory: Memory, storage: LibSQLStore) {
+    const client = (storage as unknown as { client?: ChatDatabase }).client;
+    if (!client) throw new Error('LibSQLStoreのデータベースクライアントを取得できません。');
+    adapters.set(memory, { storage, client });
 }
 
-export function withChatDatabase<T>(filename: string, operation: (db: Database.Database) => T): T {
-    const db = new Database(filename, { timeout: 1000 });
-    try { return operation(db); } finally { db.close(); }
+export async function withChatTransaction<T>(
+    db: ChatDatabase,
+    mode: 'write' | 'read',
+    operation: (tx: ChatTransaction) => Promise<T>
+): Promise<T> {
+    const tx = await db.transaction(mode);
+    try {
+        const result = await operation(tx);
+        await tx.commit();
+        return result;
+    } finally {
+        tx.close();
+    }
 }
 
-export async function getChatDatabasePath(memory: Memory): Promise<string | undefined> {
+export async function executeChatSql(target: ChatDatabase | ChatTransaction, sql: string): Promise<void> {
+    if (typeof target.executeMultiple === 'function') {
+        await target.executeMultiple(sql);
+        return;
+    }
+    await target.execute(sql);
+}
+
+export async function getChatDatabase(memory: Memory): Promise<ChatDatabase | undefined> {
     const adapter = adapters.get(memory);
     if (!adapter) return;
     adapter.initialized ??= initialize(adapter).catch(error => {
@@ -22,14 +47,14 @@ export async function getChatDatabasePath(memory: Memory): Promise<string | unde
         throw error;
     });
     await adapter.initialized;
-    return adapter.filename;
+    return adapter.client;
 }
 
-async function initialize({ filename, storage }: { filename: string; storage: LibSQLStore }) {
+async function initialize({ storage, client }: { storage: LibSQLStore; client: ChatDatabase }) {
     await storage.init();
-    withChatDatabase(filename, db => db.transaction(() => {
-        // 原文の保存・削除と同じトランザクションで保存順と要約の世代を更新する。
-        db.exec(`
+    await withChatTransaction(client, 'write', async tx => {
+        // 原文の保存・削除と同じ DB 接続とトランザクションで保存順と要約の世代を更新する。
+        await executeChatSql(tx, `
             CREATE TABLE IF NOT EXISTS tonarice_chat_sequence (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 message_id TEXT NOT NULL UNIQUE,
@@ -102,37 +127,58 @@ async function initialize({ filename, storage }: { filename: string; storage: Li
                 ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, summary = '';
             END;
         `);
-        const jobColumns = new Set((db.pragma('table_info(tonarice_learning_jobs)') as { name: string }[]).map(column => column.name));
-        if (!jobColumns.has('attempts')) db.exec('ALTER TABLE tonarice_learning_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
-        if (!jobColumns.has('lease_token')) db.exec('ALTER TABLE tonarice_learning_jobs ADD COLUMN lease_token TEXT');
-        db.exec('CREATE INDEX IF NOT EXISTS tonarice_learning_thread ON tonarice_learning_jobs(thread_id, status, due_at, source_seq)');
-        db.exec(`
+        const info = await tx.execute('PRAGMA table_info(tonarice_learning_jobs)');
+        const jobColumns = new Set(info.rows.map(column => String(column.name)));
+        if (!jobColumns.has('attempts')) await tx.execute('ALTER TABLE tonarice_learning_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+        if (!jobColumns.has('lease_token')) await tx.execute('ALTER TABLE tonarice_learning_jobs ADD COLUMN lease_token TEXT');
+        await tx.execute('CREATE INDEX IF NOT EXISTS tonarice_learning_thread ON tonarice_learning_jobs(thread_id, status, due_at, source_seq)');
+        await tx.execute(`
             INSERT INTO tonarice_chat_sequence (message_id, thread_id)
             SELECT m.id, m.thread_id FROM "${TABLE_MESSAGES}" m
             WHERE NOT EXISTS (SELECT 1 FROM tonarice_chat_sequence s WHERE s.message_id = m.id)
-            ORDER BY m."createdAt", m.id;
+            ORDER BY m."createdAt", m.id
         `);
-    }).immediate());
+    });
 }
 
 export interface ChatSequenceState { generation: number; coveredSeq: number; summary: string }
 
-export function readChatSequence(filename: string, threadId: string) {
-    return withChatDatabase(filename, db => db.transaction(() => {
-        const state = db.prepare(`
-            SELECT generation, covered_seq AS coveredSeq, summary FROM tonarice_chat_context WHERE thread_id = ?
-        `).get(threadId) as ChatSequenceState | undefined;
-        const sequence = db.prepare('SELECT message_id AS id, seq FROM tonarice_chat_sequence WHERE thread_id = ? ORDER BY seq')
-            .all(threadId) as { id: string; seq: number }[];
-        return { state: state ?? { generation: 0, coveredSeq: 0, summary: '' }, sequence };
-    })());
+export async function readChatSequence(db: ChatDatabase, threadId: string) {
+    return withChatTransaction(db, 'read', async tx => {
+        const stateResult = await tx.execute({
+            sql: 'SELECT generation, covered_seq AS coveredSeq, summary FROM tonarice_chat_context WHERE thread_id = ?',
+            args: [threadId]
+        });
+        const stateRow = stateResult.rows[0];
+        const state: ChatSequenceState = stateRow ? {
+            generation: Number(stateRow.generation),
+            coveredSeq: Number(stateRow.coveredSeq),
+            summary: String(stateRow.summary ?? '')
+        } : { generation: 0, coveredSeq: 0, summary: '' };
+        const sequenceResult = await tx.execute({
+            sql: 'SELECT message_id AS id, seq FROM tonarice_chat_sequence WHERE thread_id = ? ORDER BY seq',
+            args: [threadId]
+        });
+        const sequence = sequenceResult.rows.map(row => ({ id: String(row.id), seq: Number(row.seq) }));
+        return { state, sequence };
+    });
 }
 
-export function saveChatSummary(filename: string, threadId: string, previous: ChatSequenceState, coveredSeq: number, summary: string) {
-    return withChatDatabase(filename, db => db.prepare(`
-        INSERT INTO tonarice_chat_context (thread_id, generation, covered_seq, summary)
-        SELECT ?, ?, ?, ? WHERE ? = COALESCE((SELECT generation FROM tonarice_chat_context WHERE thread_id = ?), 0)
-        ON CONFLICT(thread_id) DO UPDATE SET covered_seq = excluded.covered_seq, summary = excluded.summary
-        WHERE generation = excluded.generation AND covered_seq = ?
-    `).run(threadId, previous.generation, coveredSeq, summary, previous.generation, threadId, previous.coveredSeq).changes === 1);
+export async function saveChatSummary(
+    db: ChatDatabase,
+    threadId: string,
+    previous: ChatSequenceState,
+    coveredSeq: number,
+    summary: string
+): Promise<boolean> {
+    const result = await db.execute({
+        sql: `
+            INSERT INTO tonarice_chat_context (thread_id, generation, covered_seq, summary)
+            SELECT ?, ?, ?, ? WHERE ? = COALESCE((SELECT generation FROM tonarice_chat_context WHERE thread_id = ?), 0)
+            ON CONFLICT(thread_id) DO UPDATE SET covered_seq = excluded.covered_seq, summary = excluded.summary
+            WHERE generation = excluded.generation AND covered_seq = ?
+        `,
+        args: [threadId, previous.generation, coveredSeq, summary, previous.generation, threadId, previous.coveredSeq]
+    });
+    return result.rowsAffected === 1;
 }

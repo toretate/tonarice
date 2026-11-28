@@ -1,5 +1,5 @@
 import { defineNitroPlugin } from 'nitropack/runtime';
-import { getChatDatabasePath } from '../mastra/chat-sequence';
+import { getChatDatabase } from '../mastra/chat-sequence';
 import { getMemoryStore } from '../mastra/memory-store';
 import { runLearningOnce } from '../mastra/learning-jobs';
 
@@ -9,8 +9,8 @@ export default defineNitroPlugin(nitro => {
     const tick = () => {
         if (work || controller.signal.aborted) return;
         work = (async () => {
-            const path = await getChatDatabasePath(getMemoryStore().memory);
-            if (path && !controller.signal.aborted) await runLearningOnce(path, controller.signal);
+            const db = await getChatDatabase(getMemoryStore().memory);
+            if (db && !controller.signal.aborted) await runLearningOnce(db, controller.signal);
         })().catch(() => console.warn('[記憶] 遅延抽出のスケジューラで処理に失敗しました。')).finally(() => { work = undefined; });
     };
     const timer = setInterval(tick, 5000);

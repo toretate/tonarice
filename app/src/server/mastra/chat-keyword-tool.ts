@@ -1,10 +1,11 @@
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { keywordTerms, searchConversationKeywords, searchSharedKeywords } from './chat-keyword-search';
+import type { ChatDatabase } from './chat-sequence';
 import { isOwnedMascot } from '../utils/mascot-prompts';
 import { observeTool } from './tool-observation';
 
-export interface KeywordSearchScope { filename: string; owner: string; mascot: string; currentThread: string }
+export interface KeywordSearchScope { db: ChatDatabase; owner: string; mascot: string; currentThread: string }
 
 export const mastraKeywordSearchTool = createTool({
     id: 'searchPastRecords',
@@ -16,7 +17,7 @@ export const mastraKeywordSearchTool = createTool({
         return observeTool(requestContext, 'searchPastRecords', async () => {
             try {
                 const terms = keywordTerms(query);
-                const results = searchConversationKeywords(scope.filename, scope.owner, scope.mascot, scope.currentThread, terms, abortSignal);
+                const results = await searchConversationKeywords(scope.db, scope.owner, scope.mascot, scope.currentThread, terms, abortSignal);
                 abortSignal?.throwIfAborted();
                 return { results: [...results, ...searchSharedKeywords(scope.owner, terms)] };
             } catch {

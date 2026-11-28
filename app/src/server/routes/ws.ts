@@ -357,7 +357,7 @@ export default defineWebSocketHandler({
                         companionContext,
                         keywordSearchScope: enableTools && memoryTurn.kind === 'persistent' && memoryTurn.context
                             && isOwnedMascot(userId, mascotId)
-                            ? { filename: memoryTurn.context.filename, owner: userId, mascot: mascotId, currentThread: memoryTurn.context.threadId }
+                            ? { db: memoryTurn.context.db, owner: userId, mascot: mascotId, currentThread: memoryTurn.context.threadId }
                             : undefined,
                         attachments,
                         weatherEnabled: enableTools && tools?.toolsWeather === true,

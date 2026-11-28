@@ -49,7 +49,7 @@ export function readCompanionSnapshot(owner: string, mascot: string) {
 }
 
 export function updateCompanionMemory(
-    owner: string, mascot: string, expectedVersion: string, batchSource: MemorySource, candidates: MemoryCandidate[], valid: () => boolean
+    owner: string, mascot: string, expectedVersion: string, batchSource: MemorySource, candidates: MemoryCandidate[], valid: () => boolean = () => true
 ) {
     if (!isOwnedMascot(owner, mascot)) return 'gone';
     return useMascotFiles(directoryOf(owner, mascot), (files, commit) => {
@@ -117,12 +117,12 @@ export function updateCompanionMemory(
     });
 }
 
-export function purgeCompanionSources(owner: string, mascot: string, loadExisting: () => ReadonlySet<string>) {
+export function purgeCompanionSources(owner: string, mascot: string, existingOrLoader: ReadonlySet<string> | (() => ReadonlySet<string>)) {
     if (!isOwnedMascot(owner, mascot)) return;
+    const existing = typeof existingOrLoader === 'function' ? existingOrLoader() : existingOrLoader;
     useMascotFiles(directoryOf(owner, mascot), (files, commit) => {
         if (!files['pulse.json']) return;
         const state = readPulse(files['pulse.json']);
-        const existing = loadExisting();
         const removed = state.items.filter(item => !sourceExists(item.source, existing));
         const revisions = state.revisions.filter(revision => sourceExists(revision.source, existing)
             && revision.changes.every(change => (!change.before || sourceExists(change.before.source, existing))

@@ -6,7 +6,7 @@ import { getUserConfigPath } from '../utils/user-config-path';
 import { isOwnedMascot } from '../utils/mascot-prompts';
 import { canonicalLmStudioEndpoint, isDefaultLmStudioEndpoint } from '../utils/lmstudio-fetch';
 import { resolveMastraChatModel } from './model-resolver';
-import { getChatDatabasePath, readChatSequence, withChatDatabase } from './chat-sequence';
+import { getChatDatabase, readChatSequence, type ChatDatabase } from './chat-sequence';
 import { createMemoryIdentity, getMemoryStore } from './memory-store';
 import { getCompanionState, purgeCompanionSources, readCompanionSnapshot, updateCompanionMemory } from './companion-memory';
 import { broadcastToUser } from '../utils/user-connections';
@@ -39,17 +39,18 @@ export function learningMetadata(userId: string, mascotId: string, engine: Learn
         model: { engine, model, endpoint: safeEndpoint } };
 }
 
-export function refreshCompanionSources(filename: string, userId: string, mascotId: string) {
-    purgeCompanionSources(userId, mascotId, () => withChatDatabase(filename, db => {
-        const { resource } = createMemoryIdentity(userId, mascotId, 'scope', false);
-        const rows = db.prepare(`
+export async function refreshCompanionSources(db: ChatDatabase, userId: string, mascotId: string) {
+    const { resource } = createMemoryIdentity(userId, mascotId, 'scope', false);
+    const result = await db.execute({
+        sql: `
             SELECT j.source_id AS id FROM tonarice_learning_jobs j
             JOIN "${TABLE_MESSAGES}" m ON m.id = j.source_id AND m.thread_id = j.thread_id
             JOIN "${TABLE_THREADS}" t ON t.id = j.thread_id
             WHERE j.user_id = ? AND j.mascot_id = ? AND t."resourceId" = ? AND m."resourceId" = ?
-        `).all(userId, mascotId, resource, resource) as { id: string }[];
-        return new Set(rows.map(row => row.id));
-    }));
+        `,
+        args: [userId, mascotId, resource, resource]
+    });
+    purgeCompanionSources(userId, mascotId, new Set(result.rows.map(row => String(row.id))));
 }
 
 function resolveLearningModel(owner: string, selection: LearningModel) {
@@ -75,14 +76,15 @@ function resolveLearningModel(owner: string, selection: LearningModel) {
     }).resolvedModel as LanguageModel;
 }
 
-export function learningStatus(filename: string, userId: string, mascotId: string) {
-    return withChatDatabase(filename, db => {
-        const states = db.prepare(`
+export async function learningStatus(db: ChatDatabase, userId: string, mascotId: string) {
+    const result = await db.execute({
+        sql: `
             SELECT DISTINCT status FROM tonarice_learning_jobs WHERE user_id = ? AND mascot_id = ?
             AND status IN ('pending_credentials', 'needs_review', 'failed')
-        `).all(userId, mascotId) as { status: string }[];
-        return states.map(value => value.status);
+        `,
+        args: [userId, mascotId]
     });
+    return result.rows.map(value => String(value.status));
 }
 
 function sourceOf(evidence: LearningEvidence[]): MemorySource {
@@ -90,22 +92,22 @@ function sourceOf(evidence: LearningEvidence[]): MemorySource {
     return { id: latest.id, seq: latest.seq, observedAt: latest.observedAt, sourceIds: evidence.map(item => item.id) };
 }
 
-export async function runLearningOnce(filename: string, signal: AbortSignal) {
+export async function runLearningOnce(db: ChatDatabase, signal: AbortSignal) {
     if (signal.aborted) return;
-    const batch = claimLearningBatch(filename);
+    const batch = await claimLearningBatch(db);
     if (!batch) return;
     const { user_id, mascot_id, thread_id } = batch.head;
-    const finish = (status: string, delay?: number, failed?: boolean) => finishLearningBatch(filename, batch.token, status, delay, failed);
+    const finish = (status: string, delay?: number, failed?: boolean) => finishLearningBatch(db, batch.token, status, delay, failed);
     try {
-        if (!isOwnedMascot(user_id, mascot_id)) return finish('excluded');
-        if (!batch.evidence.length) return finish('done');
-        refreshCompanionSources(filename, user_id, mascot_id);
+        if (!isOwnedMascot(user_id, mascot_id)) return await finish('excluded');
+        if (!batch.evidence.length) return await finish('done');
+        await refreshCompanionSources(db, user_id, mascot_id);
         const snapshot = readCompanionSnapshot(user_id, mascot_id);
-        if (!snapshot?.enabled) return finish('pending', 10 * 60000);
-        const generation = readChatSequence(filename, thread_id).state.generation;
-        const chosen = withChatDatabase(filename, db => latestLearningModel(db, user_id, mascot_id)) ?? batch.head.model_settings;
+        if (!snapshot?.enabled) return await finish('pending', 10 * 60000);
+        const generation = (await readChatSequence(db, thread_id)).state.generation;
+        const chosen = await latestLearningModel(db, user_id, mascot_id) ?? batch.head.model_settings;
         const model = resolveLearningModel(user_id, JSON.parse(chosen) as LearningModel);
-        if (!model) return finish('pending_credentials', 60000);
+        if (!model) return await finish('pending_credentials', 60000);
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
         const { text } = await generateText({
             model, abortSignal: deadline, maxRetries: 0, maxOutputTokens: 900,
@@ -120,11 +122,13 @@ export async function runLearningOnce(filename: string, signal: AbortSignal) {
             const evidence = selected ? batch.evidence.filter((_item, index) => selected.has(index + 1)) : batch.evidence;
             return { ...candidate, source: sourceOf(evidence) };
         });
-        const status = updateCompanionMemory(user_id, mascot_id, snapshot.version, sourceOf(batch.evidence), changes,
-            () => !signal.aborted && canCommitLearningBatch(filename, batch, generation, chosen));
-        if (status === 'conflict' || status === 'gone') finish('pending', 60000);
+        if (signal.aborted || !await canCommitLearningBatch(db, batch, generation, chosen)) {
+            return await finish('pending', 60000);
+        }
+        const status = updateCompanionMemory(user_id, mascot_id, snapshot.version, sourceOf(batch.evidence), changes);
+        if (status === 'conflict' || status === 'gone') await finish('pending', 60000);
         else {
-            finish(status === 'updated' ? 'done' : status);
+            await finish(status === 'updated' ? 'done' : status);
             if (status === 'updated') {
                 const revision = getCompanionState(user_id, mascot_id)?.revision;
                 if (revision) broadcastToUser(user_id, 'companion-memory-updated', { mascotId: mascot_id, id: revision.id });
@@ -133,13 +137,13 @@ export async function runLearningOnce(filename: string, signal: AbortSignal) {
     } catch (error) {
         const statusCode = typeof error === 'object' && error !== null && 'statusCode' in error ? error.statusCode : undefined;
         const credentials = statusCode === 401 || statusCode === 403;
-        finish(credentials ? 'pending_credentials' : 'pending', signal.aborted ? 0 : 5 * 60000, !credentials && !signal.aborted);
+        await finish(credentials ? 'pending_credentials' : 'pending', signal.aborted ? 0 : 5 * 60000, !credentials && !signal.aborted);
         if (!signal.aborted) console.warn('[記憶] 自動抽出を完了できませんでした。');
     }
 }
 
 export async function refreshSharedCompanionSources(userId: string, mascotId: string) {
-    const filename = await getChatDatabasePath(getMemoryStore().memory);
-    if (filename) refreshCompanionSources(filename, userId, mascotId);
-    return filename;
+    const db = await getChatDatabase(getMemoryStore().memory);
+    if (db) await refreshCompanionSources(db, userId, mascotId);
+    return db;
 }

@@ -13,9 +13,9 @@ export default defineEventHandler(async event => {
         : typeof body.deleteId === 'string' ? { deleteId: body.deleteId }
         : typeof body.undoId === 'string' ? { undoId: body.undoId } : undefined;
     if (!action) throw createError({ statusCode: 400 });
-    const filename = await refreshSharedCompanionSources(userId, mascotId);
+    const db = await refreshSharedCompanionSources(userId, mascotId);
     const result = editCompanionState(userId, mascotId, action);
     if (result === 'gone') throw createError({ statusCode: 404 });
     if (result === 'conflict') throw createError({ statusCode: 409 });
-    return { ...getCompanionState(userId, mascotId), reasons: filename ? learningStatus(filename, userId, mascotId) : [] };
+    return { ...getCompanionState(userId, mascotId), reasons: db ? await learningStatus(db, userId, mascotId) : [] };
 });

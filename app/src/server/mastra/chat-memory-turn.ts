@@ -1,7 +1,7 @@
 import type { MastraChatHistoryItem } from './chat-input';
 import { appendMemoryTurn, listMemoryMessages, lockMemoryThread, memoryMessageId, memoryMessageText } from './memory-history';
 import { createMemoryIdentity, getMemoryStore } from './memory-store';
-import { getChatDatabasePath, readChatSequence, type ChatSequenceState } from './chat-sequence';
+import { getChatDatabase, readChatSequence, type ChatDatabase, type ChatSequenceState } from './chat-sequence';
 import type { OrderedChatMessage } from './thread-summary';
 import type { LearningMetadata } from './learning-jobs';
 
@@ -16,7 +16,7 @@ type MemoryTurn = { kind: 'transient' } | { kind: 'rejected'; message: string } 
     kind: 'persistent';
     history: MastraChatHistoryItem[];
     lastActivityAt?: number;
-    context: { filename: string; threadId: string; state: ChatSequenceState; messages: OrderedChatMessage[] } | undefined;
+    context: { db: ChatDatabase; threadId: string; state: ChatSequenceState; messages: OrderedChatMessage[] } | undefined;
     savedReply: string | undefined;
     save: (message: string, reply: string, attachments: unknown, learning?: LearningMetadata) => Promise<void>;
     release: () => void;
@@ -56,7 +56,7 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
     try {
         const { memory } = getMemoryStore();
         const stored = await listMemoryMessages(memory, scope);
-        const filename = await getChatDatabasePath(memory);
+        const db = await getChatDatabase(memory);
         const previousReply = stored.find(item => item.role === 'assistant' && item.id === memoryMessageId(scope, memoryAssistantMessageId));
         const currentUserMessageId = memoryMessageId(scope, memoryUserMessageId);
         const conversation = stored.filter(item => (item.role === 'assistant' || item.role === 'user') && item.id !== currentUserMessageId);
@@ -68,10 +68,10 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
         const history = conversation.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).slice(-10)
             .map(item => ({ sender: item.role === 'user' ? 'user' : 'mascot', text: memoryMessageText(item) }));
         const { thread: threadId } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, false);
-        const sequence = filename ? readChatSequence(filename, threadId) : undefined;
+        const sequence = db ? await readChatSequence(db, threadId) : undefined;
         const byId = new Map(stored.map(item => [item.id, item]));
-        const context = filename && sequence ? {
-            filename, threadId, state: sequence.state,
+        const context = db && sequence ? {
+            db, threadId, state: sequence.state,
             messages: sequence.sequence.flatMap((entry): OrderedChatMessage[] => {
                 const item = byId.get(entry.id);
                 if (!item || item.id === currentUserMessageId || (item.role !== 'assistant' && item.role !== 'user')) return [];

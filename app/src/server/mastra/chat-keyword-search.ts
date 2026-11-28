@@ -1,6 +1,5 @@
 import { TABLE_MESSAGES, TABLE_THREADS } from '@mastra/core/storage';
-import type Database from 'better-sqlite3';
-import { withChatDatabase } from './chat-sequence';
+import { executeChatSql, withChatTransaction, type ChatDatabase, type ChatTransaction } from './chat-sequence';
 import { createMemoryIdentity } from './memory-store';
 import { searchMemosFromDb } from '../utils/memos-service';
 import { searchTasksFromDb } from '../utils/tasks-service';
@@ -25,8 +24,8 @@ export function keywordTerms(query: string) {
     }))].slice(0, 12);
 }
 
-function initializeSearch(db: Database.Database) {
-    db.exec(`
+async function initializeSearch(tx: ChatTransaction) {
+    await executeChatSql(tx, `
         CREATE TABLE IF NOT EXISTS tonarice_keyword_checkpoint (
             resource_id TEXT PRIMARY KEY,
             seq INTEGER NOT NULL
@@ -73,50 +72,65 @@ function sourceText(content: string) {
     } catch { return ''; }
 }
 
-function indexResource(db: Database.Database, resource: string, signal?: AbortSignal) {
-    const after = db.prepare('SELECT seq FROM tonarice_keyword_checkpoint WHERE resource_id = ?').get(resource) as { seq: number } | undefined;
-    const query = db.prepare(`
-        SELECT s.seq, s.message_id, s.thread_id, m.content
-        FROM tonarice_chat_sequence s JOIN "${TABLE_MESSAGES}" m ON m.id = s.message_id
-        JOIN "${TABLE_THREADS}" t ON t.id = s.thread_id
-        WHERE s.seq > ? AND m.role IN ('user', 'assistant') AND t."resourceId" = ? AND m."resourceId" = ?
-        ORDER BY s.seq LIMIT 500
-    `);
-    const upsert = db.prepare(`
-        INSERT INTO tonarice_keyword_document (seq, message_id, resource_id, thread_id, normalized) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(seq) DO UPDATE SET normalized = excluded.normalized WHERE normalized IS NOT excluded.normalized
-    `);
-    const checkpoint = db.prepare(`
-        INSERT INTO tonarice_keyword_checkpoint (resource_id, seq) VALUES (?, ?)
-        ON CONFLICT(resource_id) DO UPDATE SET seq = MAX(seq, excluded.seq)
-    `);
-    let seq = after?.seq ?? 0;
+async function indexResource(tx: ChatTransaction, resource: string, signal?: AbortSignal) {
+    const afterResult = await tx.execute({
+        sql: 'SELECT seq FROM tonarice_keyword_checkpoint WHERE resource_id = ?',
+        args: [resource]
+    });
+    let seq = afterResult.rows[0] ? Number(afterResult.rows[0].seq) : 0;
     const deadline = performance.now() + 600;
     while (performance.now() < deadline) {
-        const rows = query.all(seq, resource, resource) as { seq: number; message_id: string; thread_id: string; content: string }[];
+        const batchResult = await tx.execute({
+            sql: `
+                SELECT s.seq, s.message_id, s.thread_id, m.content
+                FROM tonarice_chat_sequence s JOIN "${TABLE_MESSAGES}" m ON m.id = s.message_id
+                JOIN "${TABLE_THREADS}" t ON t.id = s.thread_id
+                WHERE s.seq > ? AND m.role IN ('user', 'assistant') AND t."resourceId" = ? AND m."resourceId" = ?
+                ORDER BY s.seq LIMIT 500
+            `,
+            args: [seq, resource, resource]
+        });
+        const rows = batchResult.rows;
         for (const row of rows) {
             signal?.throwIfAborted();
             if (performance.now() > deadline) break;
-            seq = row.seq;
-            upsert.run(row.seq, row.message_id, resource, row.thread_id, normalize(sourceText(row.content)));
+            seq = Number(row.seq);
+            await tx.execute({
+                sql: `
+                    INSERT INTO tonarice_keyword_document (seq, message_id, resource_id, thread_id, normalized) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(seq) DO UPDATE SET normalized = excluded.normalized WHERE normalized IS NOT excluded.normalized
+                `,
+                args: [seq, String(row.message_id), resource, String(row.thread_id), normalize(sourceText(String(row.content)))]
+            });
         }
         if (rows.length < 500) break;
     }
-    checkpoint.run(resource, seq);
+    await tx.execute({
+        sql: `
+            INSERT INTO tonarice_keyword_checkpoint (resource_id, seq) VALUES (?, ?)
+            ON CONFLICT(resource_id) DO UPDATE SET seq = MAX(seq, excluded.seq)
+        `,
+        args: [resource, seq]
+    });
 }
 
-export function searchConversationKeywords(filename: string, owner: string, mascot: string, currentThread: string,
-    terms: string[], signal?: AbortSignal
-): KeywordHit[] {
+export async function searchConversationKeywords(
+    db: ChatDatabase,
+    owner: string,
+    mascot: string,
+    currentThread: string,
+    terms: string[],
+    signal?: AbortSignal
+): Promise<KeywordHit[]> {
     if (!terms.length) return [];
     const { resource } = createMemoryIdentity(owner, mascot, 'search', false);
     const long = terms.filter(term => [...term].length >= 3);
     const short = terms.filter(term => [...term].length < 3);
     const deadline = performance.now() + 1200;
-    return withChatDatabase(filename, db => db.transaction(() => {
+    return withChatTransaction(db, 'write', async tx => {
         signal?.throwIfAborted();
-        initializeSearch(db);
-        indexResource(db, resource, signal);
+        await initializeSearch(tx);
+        await indexResource(tx, resource, signal);
         if (performance.now() > deadline) return [];
         const where: string[] = [];
         const args: (number | string)[] = [];
@@ -130,20 +144,26 @@ export function searchConversationKeywords(filename: string, owner: string, masc
         }
         // 索引の内容は返さず、同じスコープに残る原文を照合して返す。
         const score = terms.map(() => '(instr(d.normalized, ?) > 0)').join(' + ');
-        const rows = db.prepare(`
-            SELECT d.message_id AS id, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
-                ${score} AS matches
-            FROM tonarice_keyword_document d
-            JOIN "${TABLE_MESSAGES}" m ON m.id = d.message_id AND m.thread_id = d.thread_id AND m."resourceId" = d.resource_id
-            JOIN "${TABLE_THREADS}" t ON t.id = d.thread_id AND t."resourceId" = d.resource_id
-            WHERE d.resource_id = ? AND d.thread_id <> ? AND (${where.join(' OR ')})
-            ORDER BY matches DESC, d.seq DESC LIMIT 8
-        `).all(...terms, resource, currentThread, ...args) as { id: string; content: string; title?: string; session_id?: string }[];
-        return rows.map((row): KeywordHit => ({
-            kind: 'conversation', id: row.id, text: sourceText(row.content).slice(0, 600),
-            title: row.title, sessionId: row.session_id ?? undefined
+        const rowsResult = await tx.execute({
+            sql: `
+                SELECT d.message_id AS id, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
+                    ${score} AS matches
+                FROM tonarice_keyword_document d
+                JOIN "${TABLE_MESSAGES}" m ON m.id = d.message_id AND m.thread_id = d.thread_id AND m."resourceId" = d.resource_id
+                JOIN "${TABLE_THREADS}" t ON t.id = d.thread_id AND t."resourceId" = d.resource_id
+                WHERE d.resource_id = ? AND d.thread_id <> ? AND (${where.join(' OR ')})
+                ORDER BY matches DESC, d.seq DESC LIMIT 8
+            `,
+            args: [...terms, resource, currentThread, ...args]
+        });
+        return rowsResult.rows.map((row): KeywordHit => ({
+            kind: 'conversation',
+            id: String(row.id),
+            text: sourceText(String(row.content)).slice(0, 600),
+            title: typeof row.title === 'string' ? row.title : undefined,
+            sessionId: typeof row.session_id === 'string' ? row.session_id : undefined
         }));
-    }).immediate());
+    });
 }
 
 export function searchSharedKeywords(owner: string, terms: string[]): KeywordHit[] {

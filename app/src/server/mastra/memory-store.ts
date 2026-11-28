@@ -22,7 +22,7 @@ export function createMemoryStore(storageDirectory = STORAGE_DIR): { memory: Mem
     const filename = join(directory, 'memory.db');
     const storage = new LibSQLStore({ id: 'tonarice-memory', url: pathToFileURL(filename).href });
     const memory = new Memory({ storage, options: { lastMessages: 10 } });
-    registerChatSequence(memory, storage, filename);
+    registerChatSequence(memory, storage);
     return { memory, storage };
 }
 

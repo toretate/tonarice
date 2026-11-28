@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { generateText } from 'ai';
 import { createMemoryStore } from '../memory-store';
 import { appendMemoryTurn, deleteMemoryMessage, memoryMessageId } from '../memory-history';
-import { getChatDatabasePath, withChatDatabase } from '../chat-sequence';
+import { getChatDatabase } from '../chat-sequence';
 import { learningMetadata, learningStatus, refreshCompanionSources, runLearningOnce } from '../learning-jobs';
 import { editCompanionState, finishCompanionNudge, getCompanionState, readCompanionSnapshot, reserveCompanionContext, updateCompanionMemory } from '../companion-memory';
 import { writeUserMascotMemory, writeUserMascotPrompts } from '../../utils/mascot-prompts';
@@ -51,7 +51,7 @@ test('runLearningOnce_本人発言を出所別に一括抽出し削除された�
         });
         await store.storage.close();
         store = createMemoryStore(directory);
-        const filename = (await getChatDatabasePath(store.memory))!;
+        const db = (await getChatDatabase(store.memory))!;
         const extracted = [
             { kind: 'user', key: '締切', text: '週次の締切を気にする', sourceIndexes: [1] },
             { kind: 'memory', key: '別件の相談', text: '別件について相談する', sourceIndexes: [2] },
@@ -59,8 +59,8 @@ test('runLearningOnce_本人発言を出所別に一括抽出し削除された�
             { kind: 'condition', key: '近況', text: '締切と別件が気になっている', sourceIndexes: [1, 2] }
         ];
         vi.mocked(generateText).mockResolvedValueOnce({ text: JSON.stringify(extracted) } as Awaited<ReturnType<typeof generateText>>);
-        await runLearningOnce(filename, new AbortController().signal);
-        await runLearningOnce(filename, new AbortController().signal);
+        await runLearningOnce(db, new AbortController().signal);
+        await runLearningOnce(db, new AbortController().signal);
         expect(generateText).toHaveBeenCalledOnce();
         expect(broadcastToUser).toHaveBeenCalledOnce();
         expect(vi.mocked(generateText).mock.calls.at(-1)?.[0]).toMatchObject({
@@ -80,7 +80,7 @@ test('runLearningOnce_本人発言を出所別に一括抽出し削除された�
         expect(reserveCompanionContext(scope.userId, scope.mascotId, true)?.concern).toBeUndefined();
         const revision = getCompanionState(scope.userId, scope.mascotId)!.revision!.id;
         await deleteMemoryMessage(store.memory, scope, memoryMessageId(scope, 105));
-        refreshCompanionSources(filename, scope.userId, scope.mascotId);
+        await refreshCompanionSources(db, scope.userId, scope.mascotId);
         expect(readFileSync(join(dir, 'user.md'), 'utf8')).not.toContain('週次の締切');
         expect(readFileSync(join(dir, 'memory.md'), 'utf8')).toContain('別件について相談する');
         expect(getCompanionState(scope.userId, scope.mascotId)?.concerns).toEqual([]);
@@ -116,11 +116,11 @@ test('runLearningOnce_サーバーに利用可能なキーがなければ通信�
             userId: 201, assistantId: 202, message: '保存済み発言', reply: '返答',
             learning: learningMetadata(scope.userId, scope.mascotId, 'openai', 'test-model', undefined, true, Date.now() - 3600000)
         });
-        const filename = (await getChatDatabasePath(store.memory))!;
+        const db = (await getChatDatabase(store.memory))!;
         vi.mocked(generateText).mockClear();
-        await runLearningOnce(filename, new AbortController().signal);
+        await runLearningOnce(db, new AbortController().signal);
         expect(generateText).not.toHaveBeenCalled();
-        expect(learningStatus(filename, scope.userId, scope.mascotId)).toEqual(['pending_credentials']);
+        expect(await learningStatus(db, scope.userId, scope.mascotId)).toEqual(['pending_credentials']);
     } finally { await store.storage.close(); }
 });
 
@@ -171,11 +171,11 @@ test.each([
             userId: 301, assistantId: 302, message: '確認する情報', reply: '返答',
             learning: learningMetadata(owner, scope.mascotId, 'lmstudio', 'test-model', endpoint, true, Date.now() - 3600000)
         });
-        const filename = (await getChatDatabasePath(store.memory))!;
+        const db = (await getChatDatabase(store.memory))!;
         vi.mocked(generateText).mockReset().mockResolvedValue({ text: '[]' } as Awaited<ReturnType<typeof generateText>>);
-        await runLearningOnce(filename, new AbortController().signal);
+        await runLearningOnce(db, new AbortController().signal);
         expect(generateText).toHaveBeenCalledTimes(allowed ? 1 : 0);
-        expect(learningStatus(filename, owner, scope.mascotId)).toEqual(allowed ? [] : ['pending_credentials']);
+        expect(await learningStatus(db, owner, scope.mascotId)).toEqual(allowed ? [] : ['pending_credentials']);
     } finally { await store.storage.close(); }
 });
 
@@ -204,16 +204,16 @@ test.each(['不正JSON', '生成エラー'] as const)('runLearningOnce_%s の3�
             userId: 401, assistantId: 402, message: '抽出対象の発言', reply: '返答',
             learning: learningMetadata(scope.userId, scope.mascotId, 'lmstudio', 'test-model', undefined, true, Date.now() - 3600000)
         });
-        const filename = (await getChatDatabasePath(store.memory))!;
+        const db = (await getChatDatabase(store.memory))!;
         const generate = vi.mocked(generateText).mockReset();
         if (cause === '不正JSON') generate.mockResolvedValue({ text: 'JSON以外の応答' } as Awaited<ReturnType<typeof generateText>>);
         else generate.mockRejectedValue(new Error('生成エラー'));
         for (let run = 0; run < 4; run++) {
-            withChatDatabase(filename, db => db.prepare("UPDATE tonarice_learning_jobs SET due_at = 0 WHERE status = 'pending'").run());
-            await runLearningOnce(filename, new AbortController().signal);
+            await db.execute("UPDATE tonarice_learning_jobs SET due_at = 0 WHERE status = 'pending'");
+            await runLearningOnce(db, new AbortController().signal);
         }
         expect(generateText).toHaveBeenCalledTimes(3);
-        expect(learningStatus(filename, scope.userId, scope.mascotId)).toEqual(['failed']);
+        expect(await learningStatus(db, scope.userId, scope.mascotId)).toEqual(['failed']);
     } finally { await store.storage.close(); }
 });
 

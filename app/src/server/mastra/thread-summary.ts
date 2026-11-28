@@ -1,5 +1,5 @@
 import { generateText, type LanguageModel } from 'ai';
-import { readChatSequence, saveChatSummary, type ChatSequenceState } from './chat-sequence';
+import { readChatSequence, saveChatSummary, type ChatDatabase, type ChatSequenceState } from './chat-sequence';
 import type { MastraChatAttachment, MastraChatHistoryItem } from './chat-input';
 
 export interface OrderedChatMessage extends MastraChatHistoryItem {
@@ -31,7 +31,7 @@ export function selectRecentHistory(messages: readonly MastraChatHistoryItem[], 
 }
 
 export async function prepareThreadContext(input: {
-    filename?: string;
+    db?: ChatDatabase;
     threadId: string;
     state: ChatSequenceState;
     messages: OrderedChatMessage[];
@@ -52,7 +52,7 @@ export async function prepareThreadContext(input: {
     const recent = selectRecentHistory(input.messages, target);
     let state = input.state;
     const backlog = input.messages.slice(0, input.messages.length - recent.length).filter(item => item.seq > state.coveredSeq);
-    if (input.filename && backlog.length && target > 500 && input.maySummarize !== false) {
+    if (input.db && backlog.length && target > 500 && input.maySummarize !== false) {
         const limit = Math.min(6000, target);
         let bytes = 0;
         const span: OrderedChatMessage[] = [];
@@ -83,14 +83,14 @@ export async function prepareThreadContext(input: {
             signal.throwIfAborted();
             const coveredSeq = span.at(-1)!.seq;
             if (summary && estimate(summary) <= Math.min(2000, Math.floor(budget * 0.35))
-                && saveChatSummary(input.filename, input.threadId, state, coveredSeq, summary)) {
+                && await saveChatSummary(input.db, input.threadId, state, coveredSeq, summary)) {
                 state = { ...state, coveredSeq, summary };
             }
         } catch {
             if (input.signal.aborted) input.signal.throwIfAborted();
             console.warn('[チャット] 同一会話の要約を更新できませんでした。');
         }
-        const current = readChatSequence(input.filename, input.threadId);
+        const current = await readChatSequence(input.db, input.threadId);
         if (current.state.generation !== state.generation) {
             const live = new Set(current.sequence.map(item => item.id));
             return { history: selectRecentHistory(input.messages.filter(item => live.has(item.id)), budget), summary: '' };
