@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, nextTick, onMounted, onUnmounted, computed, watch } from 'vue';
+import { useAuthStore } from '../store/auth';
 import { useConfigStore } from '../store/config';
 import { useMascotStore } from '../store/mascot';
 import { storeToRefs } from 'pinia';
@@ -46,6 +47,7 @@ const showMusicPlayer = ref(false);
 const ttsDictionaryNotice = ref<{ type: 'loading' | 'success' | 'error'; message: string } | null>(null);
 let ttsDictionaryNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
+const authStore = useAuthStore();
 const configStore = useConfigStore();
 const mascotStore = useMascotStore();
 const taskStore = useTaskStore();
@@ -231,6 +233,7 @@ const {
     messages,
     showHistoryList,
     isHistoryLoaded,
+    hasAuthenticatedHistory,
     historyError,
     isHistoryLoading,
     loadHistory,
@@ -252,6 +255,10 @@ const {
     handleKeyDown,
     pendingAttachments,
     pendingToolApproval,
+    companionNotice,
+    companionNoticeError,
+    isUndoingCompanion,
+    undoCompanionUpdate,
     respondToToolApproval,
     attachFiles,
     removeAttachment
@@ -259,6 +266,7 @@ const {
     messages,
     activeSessionId,
     isHistoryLoaded,
+    hasAuthenticatedHistory,
     sessions,
     inputText,
     saveHistory,
@@ -472,6 +480,11 @@ onMounted(async () => {
 
     // チャットウィンドウ自身のマウスイベント透過を強制解除するリスナーを追加
     window.addEventListener('mousemove', handleChatMouseMove);
+
+    // チャット画面の単体表示やリロード時にも認証状態を同期する
+    if (!authStore.isInitialized) {
+        void authStore.checkAuthStatus();
+    }
 
     // ストアの設定データを読み込み
     if (!configStore.isLoaded) {
@@ -743,6 +756,11 @@ onMounted(() => {
             <MemoWidget />
         </div>
         <template v-else-if="conversationKind === 'chat'">
+            <div v-if="companionNotice && companionNotice.mascotId === activeMascot?.id && !isSecretMode" class="history-error" role="status">
+                <span>{{ companionNoticeError || '記憶を更新しました。' }}</span>
+                <button type="button" :disabled="isUndoingCompanion" @click="undoCompanionUpdate">元に戻す</button>
+                <button type="button" @click="companionNotice = undefined">閉じる</button>
+            </div>
             <div v-if="historyError" class="history-error" role="alert">
                 <span>{{ historyError }}</span>
                 <button v-if="!isHistoryLoaded" type="button" :disabled="isHistoryLoading || isAiResponding" @click="loadHistory">再試行</button>

@@ -1,6 +1,9 @@
 import type { Memory } from '@mastra/memory';
 import { createMemoryIdentity } from './memory-store';
 import { createChatSessionTitle } from '../../utils/chat-session-title';
+import { getChatDatabase } from './chat-sequence';
+import type { LearningMetadata } from './learning-jobs';
+import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 
 export interface HistoryScope {
     userId: string;
@@ -28,9 +31,11 @@ export async function appendMemoryTurn(memory: Memory, scope: HistoryScope, turn
     message: string;
     reply: string;
     attachments?: unknown[];
+    learning?: LearningMetadata;
 }) {
     const { resource, thread } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, scope.isSecret);
     const existing = await memory.getThreadById({ threadId: thread, resourceId: resource });
+    await getChatDatabase(memory);
     if (!existing) {
         const now = new Date();
         await memory.saveThread({ thread: {
@@ -38,11 +43,16 @@ export async function appendMemoryTurn(memory: Memory, scope: HistoryScope, turn
             title: createChatSessionTitle(turn.message), metadata: { sessionId: scope.sessionId }
         } });
     }
+    const savedAt = Date.now();
     const makeMessage = (id: number, role: 'user' | 'assistant', value: string) => ({
         id: memoryMessageId(scope, id), role, threadId: thread, resourceId: resource,
         createdAt: new Date(id), content: {
             format: 2 as const, parts: [{ type: 'text' as const, text: value }],
-            metadata: { displayId: id, ...(role === 'user' && turn.attachments?.length ? { attachments: turn.attachments } : {}) }
+            metadata: {
+                displayId: id, savedAt,
+                ...(role === 'user' && turn.attachments?.length ? { attachments: turn.attachments } : {}),
+                ...(role === 'user' && turn.learning ? { learning: turn.learning } : {})
+            }
         }
     });
     await memory.saveMessages({ messages: [
@@ -60,9 +70,14 @@ export async function listMemorySessions(memory: Memory, userId: string, mascotI
         const messages = stored.flatMap(message => {
             const { displayId, attachments } = message.content.metadata ?? {};
             if (typeof displayId !== 'number' || (message.role !== 'user' && message.role !== 'assistant')) return [];
+            const raw = rawMemoryMessageText(message);
+            const cleaned = message.role === 'assistant' ? stripModelThoughtBlocks(raw) : raw;
             return [{
                 id: displayId, sender: message.role === 'user' ? 'user' : 'mascot',
-                text: memoryMessageText(message), timestamp: message.createdAt.getTime(),
+                text: message.role === 'assistant' && !cleaned && raw.trim()
+                    ? '（応答を生成できませんでした）'
+                    : cleaned,
+                timestamp: message.createdAt.getTime(),
                 ...(Array.isArray(attachments) ? { attachments } : {})
             }];
         }).sort((a, b) => a.id - b.id);
@@ -70,8 +85,13 @@ export async function listMemorySessions(memory: Memory, userId: string, mascotI
     }))).filter(session => session !== null).sort((a, b) => b.timestamp - a.timestamp);
 }
 
-export function memoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
+function rawMemoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
     return message.content.parts.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
+}
+
+export function memoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
+    const raw = rawMemoryMessageText(message);
+    return message.role === 'assistant' ? stripModelThoughtBlocks(raw) : raw;
 }
 
 const busyThreads = new Set<string>();
@@ -89,6 +109,7 @@ export async function deleteMemoryMessage(memory: Memory, scope: HistoryScope, m
     if (!messageId) return false;
     const messages = await listMemoryMessages(memory, scope);
     if (!messages.some(message => message.id === messageId)) return false;
+    await getChatDatabase(memory);
     await memory.deleteMessages([messageId]);
     return true;
 }
@@ -98,6 +119,7 @@ export async function deleteMemoryThread(memory: Memory, scope: HistoryScope): P
     const { resource, thread } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, scope.isSecret);
     const owner = await memory.getThreadById({ threadId: thread, resourceId: resource });
     if (!owner || owner.resourceId !== resource) return false;
+    await getChatDatabase(memory);
     await memory.deleteThread(thread);
     return true;
 }
