@@ -7,6 +7,7 @@ import manageTasksPrompt from '../../skills/tool-use/prompts/manageTasks.prompt'
 import manageMemosPrompt from '../../skills/tool-use/prompts/manageMemos.prompt';
 import volumePrompt from '../../skills/tool-use/prompts/adjustVolume.prompt';
 import { stripNoThinkDirective } from '../utils/lmstudio-thinking-prompt';
+import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 
 export interface MastraChatHistoryItem {
     sender?: string;
@@ -30,19 +31,20 @@ export function buildMastraChatMessages(
 ): ModelMessage[] {
     const messages: ModelMessage[] = [];
 
-    if (history.length > 0 && history[0]?.sender !== 'user') {
-        messages.push({ role: 'user', content: 'こんにちは' });
-    }
-
     for (const item of history) {
-        const text = typeof item.text === 'string'
+        const raw = typeof item.text === 'string'
             ? (options.isLmStudio ? stripNoThinkDirective(item.text) : item.text.trim())
             : '';
+        const text = item.sender === 'user' ? raw : stripModelThoughtBlocks(raw);
         if (!text) continue;
         messages.push({
             role: item.sender === 'user' ? 'user' : 'assistant',
             content: text
         });
+    }
+
+    if (messages.length > 0 && messages[0]?.role !== 'user') {
+        messages.unshift({ role: 'user', content: 'こんにちは' });
     }
 
     const fileTexts: string[] = [];

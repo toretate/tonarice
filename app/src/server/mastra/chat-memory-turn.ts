@@ -65,8 +65,13 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
             const time = typeof savedAt === 'number' && Number.isFinite(savedAt) ? savedAt : item.createdAt.getTime();
             return Math.max(latest ?? 0, time);
         }, undefined);
-        const history = conversation.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).slice(-10)
-            .map(item => ({ sender: item.role === 'user' ? 'user' : 'mascot', text: memoryMessageText(item) }));
+        const history = conversation.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+            .flatMap(item => {
+                const text = memoryMessageText(item);
+                if (item.role === 'assistant' && !text) return [];
+                return [{ sender: item.role === 'user' ? 'user' : 'mascot', text }];
+            })
+            .slice(-10);
         const { thread: threadId } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, false);
         const sequence = db ? await readChatSequence(db, threadId) : undefined;
         const byId = new Map(stored.map(item => [item.id, item]));
@@ -75,7 +80,9 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
             messages: sequence.sequence.flatMap((entry): OrderedChatMessage[] => {
                 const item = byId.get(entry.id);
                 if (!item || item.id === currentUserMessageId || (item.role !== 'assistant' && item.role !== 'user')) return [];
-                return [{ ...entry, sender: item.role === 'user' ? 'user' : 'mascot', text: memoryMessageText(item) }];
+                const text = memoryMessageText(item);
+                if (item.role === 'assistant' && !text) return [];
+                return [{ ...entry, sender: item.role === 'user' ? 'user' : 'mascot', text }];
             })
         } : undefined;
         return {
@@ -83,7 +90,9 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
             history,
             lastActivityAt,
             context,
-            savedReply: previousReply ? memoryMessageText(previousReply) : undefined,
+            savedReply: previousReply
+                ? (memoryMessageText(previousReply) || 'ごめんね、うまく応答を作れなかったみたい…。もう一度話しかけてくれる？')
+                : undefined,
             save: (message, reply, attachments, learning) => appendMemoryTurn(memory, scope, {
                 userId: memoryUserMessageId,
                 assistantId: memoryAssistantMessageId,

@@ -20,6 +20,7 @@ export function useChatConnection(params: {
     messages: Ref<Message[]>;
     activeSessionId: Ref<string | null>;
     isHistoryLoaded?: Ref<boolean>;
+    hasAuthenticatedHistory?: Ref<boolean>;
     sessions: Ref<ChatSession[]>;
     inputText: Ref<string>;
     saveHistory: () => Promise<void>;
@@ -475,7 +476,8 @@ export function useChatConnection(params: {
         const sentMessages = messages.value;
         const sentSession = sessions.value.find(session => session.id === sentSessionId);
         const privateMode = mascotStore.isSecretMode;
-        const shouldPersist = authStore.isAuthenticated && !privateMode && !isActiveTalk;
+        const shouldPersist = (Boolean(params.hasAuthenticatedHistory?.value) || authStore.isAuthenticated)
+            && !privateMode && !isActiveTalk;
         if (shouldPersist && !sentSessionId) return;
         const retryTarget = retryMessageId !== undefined
             ? sentMessages.find(message => message.id === retryMessageId && message.sender === 'user')

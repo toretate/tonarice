@@ -72,3 +72,108 @@ test('prepareThreadContext_圧縮が失敗しても直近の原文を予算内�
         try { rmSync(directory, { recursive: true, force: true }); } catch { /* OS の一時領域に残す。 */ }
     }
 });
+
+test('prepareThreadContext_要約出力および既存の要約に混入した思考ブロックを除去する', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'tonarice-summary-thought-'));
+    const store = createMemoryStore(directory);
+    try {
+        const db = (await getChatDatabase(store.memory))!;
+        const summarize = vi.fn(async () => '<|channel>thought\n新しい要約を作成\n<channel|>緑色の制約で確定。[happy]');
+        const messages = [
+            { id: 'm1', seq: 1, sender: 'user', text: '条件は緑です。' },
+            { id: 'm2', seq: 2, sender: 'mascot', text: '了解。'.repeat(200) },
+            { id: 'm3', seq: 3, sender: 'user', text: '直近の確認' }
+        ];
+        const polluted = await prepareThreadContext({
+            db, threadId: 'thought-thread',
+            state: { generation: 0, coveredSeq: 0, summary: '<|channel>thought\n古い思考\n<channel|>既存の要約です。' },
+            messages, engine: 'lmstudio', model: {} as LanguageModel, message: '確認', systemPrompt: '',
+            maxOutputTokens: 4350, signal: new AbortController().signal, summarize
+        });
+        expect(polluted.summary).toBe('緑色の制約で確定。');
+        expect(polluted.summary).not.toContain('<|channel>');
+
+        const cleanedExisting = await prepareThreadContext({
+            db, threadId: 'thought-thread-existing',
+            state: { generation: 0, coveredSeq: 3, summary: '<|channel>thought\n過去の思考\n<channel|>保存済みの綺麗な要約。' },
+            messages, engine: 'lmstudio', model: {} as LanguageModel, message: '確認', systemPrompt: '',
+            signal: new AbortController().signal, maySummarize: false
+        });
+        expect(cleanedExisting.summary).toBe('保存済みの綺麗な要約。');
+    } finally {
+        await store.storage.close();
+        try { rmSync(directory, { recursive: true, force: true }); } catch { /* OS の一時領域に残す。 */ }
+    }
+});
+
+test('prepareThreadContext_maxOutputTokensが8192かつ長いsystemPromptでも直近の対話履歴を保持する', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'tonarice-summary-budget-'));
+    const store = createMemoryStore(directory);
+    try {
+        const db = (await getChatDatabase(store.memory))!;
+        const longSystemPrompt = 'あなたは対話型マスコットです。\n'.repeat(120);
+        const messages = [
+            { id: 'u1', seq: 1, sender: 'user', text: 'いや、さっきのストーリの続きを' },
+            {
+                id: 'a1',
+                seq: 2,
+                sender: 'mascot',
+                text: 'どの展開にしますか？\n1. 出会い系\n2. 試練: 深い霧や暗い森へ進む\n3. 発見'
+            }
+        ];
+        const result = await prepareThreadContext({
+            db,
+            threadId: 'budget-thread',
+            state: { generation: 0, coveredSeq: 0, summary: '' },
+            messages,
+            engine: 'lmstudio',
+            model: {} as LanguageModel,
+            message: 'シレン',
+            systemPrompt: longSystemPrompt,
+            maxOutputTokens: 8192,
+            signal: new AbortController().signal,
+            maySummarize: false
+        });
+        expect(result.history.length).toBeGreaterThanOrEqual(2);
+        expect(result.history.at(-1)?.text).toContain('試練');
+        expect(result.history.at(-2)?.text).toContain('ストーリの続き');
+    } finally {
+        await store.storage.close();
+        try { rmSync(directory, { recursive: true, force: true }); } catch { /* OS の一時領域に残す。 */ }
+    }
+});
+
+test('prepareThreadContext_直前の長文応答が予算を超えてもUTF8境界を保って末尾を履歴に残す', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'tonarice-summary-tail-'));
+    const store = createMemoryStore(directory);
+    try {
+        const db = (await getChatDatabase(store.memory))!;
+        const longStory = 'ピコの冒険はつづきます。'.repeat(160) + 'ここからが後半の物語の核心です！';
+        const messages = [
+            { id: 'u1', seq: 1, sender: 'user', text: 'ストーリーを作って' },
+            { id: 'a1', seq: 2, sender: 'mascot', text: longStory }
+        ];
+        const summarize = vi.fn(async () => 'これまでのあらすじ');
+        const result = await prepareThreadContext({
+            db,
+            threadId: 'tail-thread',
+            state: { generation: 0, coveredSeq: 0, summary: '' },
+            messages,
+            engine: 'lmstudio',
+            model: {} as LanguageModel,
+            message: '続けて',
+            systemPrompt: '親しみやすく返答',
+            maxOutputTokens: 8192,
+            signal: new AbortController().signal,
+            summarize
+        });
+        expect(result.history.length).toBeGreaterThan(0);
+        const last = result.history.at(-1);
+        expect(last?.sender).toBe('mascot');
+        expect(last?.text).toContain('ここからが後半の物語の核心です！');
+        expect(last?.text).not.toContain('\uFFFD');
+    } finally {
+        await store.storage.close();
+        try { rmSync(directory, { recursive: true, force: true }); } catch { /* OS の一時領域に残す。 */ }
+    }
+});

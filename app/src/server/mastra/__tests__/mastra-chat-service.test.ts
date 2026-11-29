@@ -151,4 +151,128 @@ describe('MastraChatService.generateResponseのテスト', () => {
         expect(JSON.stringify(generate.mock.calls[1]?.[0])).toContain('22.5°C');
         expect(JSON.stringify(generate.mock.calls[1]?.[0])).toContain('取得済み');
     });
+
+    it('generateResponse_channel思考ブロックを除去して感情タグと本文だけを残すこと', async () => {
+        const model = createMockModel({
+            mockText: '<|channel>thought\nユーザーへの返答を考えよう。\n<channel|>おかえり！今日はどうだった？ [happy]',
+            version: 'v2'
+        });
+
+        const reply = await MastraChatService.generateResponse({
+            message: 'ただいま',
+            systemPrompt: '親しみやすく返答',
+            resolvedModel: model,
+            engine: 'lmstudio',
+            modelId: 'gemma-4'
+        });
+
+        expect(reply).toBe('おかえり！今日はどうだった？ [happy]');
+    });
+
+    it('generateResponse_複数ステップのツール実行でも各ステップの思考ブロックを除去すること', async () => {
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({
+                current: { temperature_2m: 18, relative_humidity_2m: 50, weather_code: 0, wind_speed_10m: 5 }
+            })
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const model = createMockModel({ mockText: '未使用', version: 'v2' });
+        let callCount = 0;
+        vi.spyOn(model as { doGenerate: (options: unknown) => Promise<unknown> }, 'doGenerate').mockImplementation(async () => {
+            callCount += 1;
+            if (callCount === 1) {
+                return {
+                    content: [
+                        { type: 'text', text: 'テンプレート側で開始済みの思考\n<channel|>調べてみるね！' },
+                        { type: 'tool-call', toolCallId: 'weather-step', toolName: 'getWeather', input: '{"city":"東京"}' }
+                    ],
+                    finishReason: 'tool-calls',
+                    usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+                    warnings: []
+                };
+            }
+            return {
+                content: [{ type: 'text', text: '<|channel>thought\n天気の結果を伝える\n<channel|>東京は快晴だよ！ [happy]' }],
+                finishReason: 'stop',
+                usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+                warnings: []
+            };
+        });
+
+        const reply = await MastraChatService.generateResponse({
+            message: '東京の天気は？',
+            systemPrompt: '簡潔に回答してください。',
+            resolvedModel: model,
+            engine: 'lmstudio',
+            modelId: 'gemma-4',
+            weatherEnabled: true
+        });
+
+        expect(reply).toBe('調べてみるね！\n東京は快晴だよ！ [happy]');
+        expect(reply).not.toContain('channel|>');
+    });
+
+    it('generateResponse_思考のみでlength打ち切りになった場合は長文打ち切りフォールバックを返すこと', async () => {
+        const model = createMockModel({ mockText: '未使用', version: 'v2' });
+        vi.spyOn(model as { doGenerate: (options: unknown) => Promise<unknown> }, 'doGenerate').mockResolvedValue({
+            content: [{ type: 'text', text: '<|channel>thought\n思考の途中で上限に達した...' }],
+            finishReason: 'length',
+            usage: { inputTokens: 10, outputTokens: 2048, totalTokens: 2058 },
+            warnings: []
+        });
+
+        const reply = await MastraChatService.generateResponse({
+            message: '長い相談',
+            systemPrompt: '簡潔に回答してください。',
+            resolvedModel: model,
+            engine: 'lmstudio',
+            modelId: 'gemma-4'
+        });
+
+        expect(reply).toBe('うーん、考えているうちに言葉が長くなりすぎちゃったみたい…！ごめんね、もう一度お願いできる？（応答長の上限を上げると安定するよ）');
+        expect(reply).not.toContain('thought');
+    });
+
+    it('generateResponse_ツール成功後に最終発話が思考のみで空ならツール結果のmessageを返すこと', async () => {
+        const model = createMockModel({ mockText: '未使用', version: 'v2' });
+        let callCount = 0;
+        vi.spyOn(model as { doGenerate: (options: unknown) => Promise<unknown> }, 'doGenerate').mockImplementation(async () => {
+            callCount += 1;
+            if (callCount === 1) {
+                return {
+                    content: [{
+                        type: 'tool-call',
+                        toolCallId: 'task-1',
+                        toolName: 'manageTasks',
+                        input: '{"action":"add","title":"牛乳を買う"}'
+                    }],
+                    finishReason: 'tool-calls',
+                    usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+                    warnings: []
+                };
+            }
+            return {
+                content: [{ type: 'text', text: '<|channel>thought\nツール結果を確認したところで上限\n' }],
+                finishReason: 'length',
+                usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+                warnings: []
+            };
+        });
+
+        const reply = await MastraChatService.generateResponse({
+            message: '牛乳を買うタスクを追加して',
+            systemPrompt: '簡潔に回答してください。',
+            resolvedModel: model,
+            engine: 'lmstudio',
+            modelId: 'gemma-4',
+            executeDataTool: async () => JSON.stringify({
+                success: true,
+                message: 'タスク「牛乳を買う」を追加しました。'
+            })
+        });
+
+        expect(reply).toBe('タスク「牛乳を買う」を追加しました。');
+        expect(reply).not.toContain('<|channel>');
+    });
 });

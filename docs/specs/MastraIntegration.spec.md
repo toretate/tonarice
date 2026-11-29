@@ -63,6 +63,7 @@ MastraをAIエージェントのオーケストレーション基盤として段
 - LM Studioは設定されたエンドポイントの`/v1/chat/completions`を使用し、APIキーを要求しない。モデルと接続先はリクエストごとに解決する。
 - LM Studioの`repetitionPenalty`と`enableThinking: false`は既存経路と同じリクエスト本文へ変換する。
 - LM Studioの対話経路では`/no_think`を追加しない。送信する過去履歴からは同トークンを除去し、保存済み履歴は変更しない。SDKの思考設定をMastra経由で利用する経路は未実装である。
+- モデルの思考トークン（`<|channel>thought ... <channel|>`、`<think>...</think>`、`<thought>...</thought>`、`Thinking Process:` 等）は、応答表示・TTS・履歴保存・会話要約・伴走記憶抽出の前に除去する。保存済みのAI応答に思考トークンが残っている場合も、読み込み・要約・検索時に除去して扱う。思考のみで出力上限に達して本文が空になった場合は、ツール結果または既定のフォールバック応答を返す。
 - Request Contextへ格納できる識別情報はエンジン名とモデルIDに限定する。
 - システムプロンプトはRequest Contextへ格納せず、Agent実行オプションとして渡す。
 - 通常チャットでは、Mastra Memory（`@mastra/memory`）とlibSQLが会話履歴の正本となる。WebSocket側で成功した発話・表示用の応答と添付を保存し、次回の生成では同一会話の増分要約と予算に収まる直近原文を使う。システムプロンプト、ツール呼び出しの生データ、失敗時の応答は保存しない。

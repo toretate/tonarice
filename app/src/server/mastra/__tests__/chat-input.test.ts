@@ -86,6 +86,20 @@ describe('buildMastraChatMessagesのテスト', () => {
             { role: 'user', content: '今回の質問' }
         ]);
     });
+
+    it('buildMastraChatMessages_assistant履歴の思考ブロックを除去しユーザー発言の言及は保持すること', () => {
+        const messages = buildMastraChatMessages('続けてお願い', [
+            { sender: 'user', text: '<|channel>thought って何のタグ？' },
+            { sender: 'mascot', text: '<|channel>thought\nユーザーへの説明を考える\n<channel|>モデルの思考用タグだよ！' },
+            { sender: 'mascot', text: '<|channel>thought\n未閉鎖の思考だけで終わった応答' }
+        ]);
+
+        expect(messages).toEqual([
+            { role: 'user', content: '<|channel>thought って何のタグ？' },
+            { role: 'assistant', content: 'モデルの思考用タグだよ！' },
+            { role: 'user', content: '続けてお願い' }
+        ]);
+    });
 });
 
 describe('buildMastraChatInstructionsのテスト', () => {

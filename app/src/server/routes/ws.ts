@@ -327,7 +327,18 @@ export default defineWebSocketHandler({
                     });
                     const context = memoryTurn.kind === 'persistent' && memoryTurn.context
                         ? await prepareThreadContext({
-                            ...memoryTurn.context, model: resolved.resolvedModel as LanguageModel, engine: resolved.engine,
+                            ...memoryTurn.context,
+                            model: (resolved.engine === 'lmstudio' && enableThinking !== false
+                                ? resolveMastraChatModel({
+                                    engine: engine || 'gemini',
+                                    model,
+                                    apiKey,
+                                    lmstudioEndpoint,
+                                    repetitionPenalty,
+                                    enableThinking: false
+                                }).resolvedModel
+                                : resolved.resolvedModel) as LanguageModel,
+                            engine: resolved.engine,
                             message, attachments, systemPrompt: prompt.systemPrompt, maxOutputTokens, signal: generationBudget.signal,
                             maySummarize: resolved.engine !== 'lmstudio' || resolved.modelId !== 'unspecified'
                         })

@@ -3,6 +3,7 @@ import { executeChatSql, withChatTransaction, type ChatDatabase, type ChatTransa
 import { createMemoryIdentity } from './memory-store';
 import { searchMemosFromDb } from '../utils/memos-service';
 import { searchTasksFromDb } from '../utils/tasks-service';
+import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 
 export interface KeywordHit {
     kind: 'conversation' | 'memo' | 'task';
@@ -65,10 +66,11 @@ async function initializeSearch(tx: ChatTransaction) {
     `);
 }
 
-function sourceText(content: string) {
+function sourceText(content: string, role?: string) {
     try {
         const value = JSON.parse(content) as { parts?: { type: string; text?: string }[] };
-        return value.parts?.flatMap(part => part.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n') ?? '';
+        const text = value.parts?.flatMap(part => part.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n') ?? '';
+        return role === 'assistant' ? stripModelThoughtBlocks(text) : text;
     } catch { return ''; }
 }
 
@@ -82,7 +84,7 @@ async function indexResource(tx: ChatTransaction, resource: string, signal?: Abo
     while (performance.now() < deadline) {
         const batchResult = await tx.execute({
             sql: `
-                SELECT s.seq, s.message_id, s.thread_id, m.content
+                SELECT s.seq, s.message_id, s.thread_id, m.role, m.content
                 FROM tonarice_chat_sequence s JOIN "${TABLE_MESSAGES}" m ON m.id = s.message_id
                 JOIN "${TABLE_THREADS}" t ON t.id = s.thread_id
                 WHERE s.seq > ? AND m.role IN ('user', 'assistant') AND t."resourceId" = ? AND m."resourceId" = ?
@@ -100,7 +102,7 @@ async function indexResource(tx: ChatTransaction, resource: string, signal?: Abo
                     INSERT INTO tonarice_keyword_document (seq, message_id, resource_id, thread_id, normalized) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(seq) DO UPDATE SET normalized = excluded.normalized WHERE normalized IS NOT excluded.normalized
                 `,
-                args: [seq, String(row.message_id), resource, String(row.thread_id), normalize(sourceText(String(row.content)))]
+                args: [seq, String(row.message_id), resource, String(row.thread_id), normalize(sourceText(String(row.content), String(row.role)))]
             });
         }
         if (rows.length < 500) break;
@@ -146,7 +148,7 @@ export async function searchConversationKeywords(
         const score = terms.map(() => '(instr(d.normalized, ?) > 0)').join(' + ');
         const rowsResult = await tx.execute({
             sql: `
-                SELECT d.message_id AS id, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
+                SELECT d.message_id AS id, m.role, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
                     ${score} AS matches
                 FROM tonarice_keyword_document d
                 JOIN "${TABLE_MESSAGES}" m ON m.id = d.message_id AND m.thread_id = d.thread_id AND m."resourceId" = d.resource_id
@@ -159,7 +161,7 @@ export async function searchConversationKeywords(
         return rowsResult.rows.map((row): KeywordHit => ({
             kind: 'conversation',
             id: String(row.id),
-            text: sourceText(String(row.content)).slice(0, 600),
+            text: sourceText(String(row.content), String(row.role)).slice(0, 600),
             title: typeof row.title === 'string' ? row.title : undefined,
             sessionId: typeof row.session_id === 'string' ? row.session_id : undefined
         }));

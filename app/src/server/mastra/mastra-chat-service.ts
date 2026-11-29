@@ -6,6 +6,7 @@ import type { MastraChatAttachment, MastraChatHistoryItem } from './chat-input';
 import type { ToolStatusCallback } from './tool-observation';
 import { GenerationBudget } from './generation-budget';
 import type { KeywordSearchScope } from './chat-keyword-tool';
+import { cleanAgentStepsText } from '../utils/model-thought-sanitizer';
 
 function stableValue(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(stableValue);
@@ -13,6 +14,46 @@ function stableValue(value: unknown): unknown {
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stableValue(item)]));
     }
     return value;
+}
+
+function extractToolResultMessage(value: unknown): string | null {
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed) return null;
+        try {
+            return extractToolResultMessage(JSON.parse(trimmed));
+        } catch {
+            return trimmed;
+        }
+    }
+    if (!value || typeof value !== 'object') return null;
+
+    const record = value as Record<string, unknown>;
+    if (record.payload && typeof record.payload === 'object') {
+        const payloadMessage = extractToolResultMessage(record.payload);
+        if (payloadMessage) return payloadMessage;
+    }
+    for (const key of ['message', 'error']) {
+        if (typeof record[key] === 'string' && record[key].trim()) {
+            return record[key].trim();
+        }
+    }
+    for (const key of ['result', 'output']) {
+        if (record[key] !== undefined) {
+            const nested = extractToolResultMessage(record[key]);
+            if (nested) return nested;
+        }
+    }
+    return null;
+}
+
+function buildToolResultFallback(toolResults: unknown): string | null {
+    if (!Array.isArray(toolResults)) return null;
+    const messages = toolResults
+        .map(extractToolResultMessage)
+        .filter((msg): msg is string => !!msg);
+    const unique = [...new Set(messages)];
+    return unique.length > 0 ? unique.join('\n') : null;
 }
 
 export interface MastraChatRequest {
@@ -115,8 +156,20 @@ export class MastraChatService {
             abortSignal.throwIfAborted();
             console.info(`[MastraChatService] ${params.engine}との通信が完了 (${Date.now() - startedAt} ms)`);
 
-            return response.text?.trim()
-                || 'ごめんね、うまく応答を作れなかったみたい…。もう一度話しかけてくれる？';
+            const cleanedText = cleanAgentStepsText(response);
+            if (cleanedText) return cleanedText;
+
+            const toolResultFallback = buildToolResultFallback((response as { toolResults?: unknown }).toolResults);
+            if (toolResultFallback) {
+                console.warn('[MastraChatService] クレンジング後の応答が空のため、ツール結果をフォールバックとして返します。');
+                return toolResultFallback;
+            }
+            const finishReason = (response as { finishReason?: string }).finishReason;
+            console.warn(`[MastraChatService] クレンジング後の応答が空です (finishReason: ${finishReason})`);
+            if (finishReason === 'length') {
+                return 'うーん、考えているうちに言葉が長くなりすぎちゃったみたい…！ごめんね、もう一度お願いできる？（応答長の上限を上げると安定するよ）';
+            }
+            return 'ごめんね、うまく応答を作れなかったみたい…。もう一度話しかけてくれる？';
         } catch (error) {
             console.warn(`[MastraChatService] ${params.engine}との接続エラー`);
             throw error;

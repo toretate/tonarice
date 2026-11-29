@@ -483,4 +483,43 @@ describe('useChatConnection.ts のタスク連携機能テスト', () => {
         expect(messages.value.filter(message => message.sender === 'mascot')).toHaveLength(1);
         expect(messages.value.find(message => message.sender === 'mascot')?.text).toBe('再送に成功しました。');
     });
+
+    it('sendMessage_リロード直後でauthStore未初期化でも履歴API認証済みならmemorySessionIdを送信して永続化すること', async () => {
+        useAuthStore().user = null;
+        const hasAuthenticatedHistory = ref(true);
+        const inputText = ref('リロード後の発話');
+        const connection = useChatConnection({
+            messages: ref([]),
+            activeSessionId: ref('reloaded-session'),
+            isHistoryLoaded: ref(true),
+            hasAuthenticatedHistory,
+            sessions: ref([]),
+            inputText,
+            saveHistory: vi.fn().mockResolvedValue(undefined),
+            scrollToBottom: vi.fn()
+        });
+        connection.connectWebSocket();
+        mockWebSocket.readyState = 1;
+        try {
+            await connection.sendMessage();
+            const persisted = JSON.parse(mockWebSocket.send.mock.calls.at(-1)[0]).data;
+            expect(persisted.memorySessionId).toBe('reloaded-session');
+            expect(persisted.memoryUserMessageId).toEqual(expect.any(Number));
+            expect(persisted.memoryAssistantMessageId).toEqual(expect.any(Number));
+            expect(persisted).not.toHaveProperty('history');
+
+            await mockWebSocket.onmessage({ data: JSON.stringify({ event: 'chat-response', data: { text: '返信', emotion: 'neutral' } }) });
+
+            hasAuthenticatedHistory.value = false;
+            inputText.value = '未認証の発話';
+            await connection.sendMessage();
+            const ephemeral = JSON.parse(mockWebSocket.send.mock.calls.at(-1)[0]).data;
+            expect(ephemeral).not.toHaveProperty('memorySessionId');
+            expect(ephemeral).not.toHaveProperty('memoryUserMessageId');
+            expect(ephemeral).not.toHaveProperty('memoryAssistantMessageId');
+            expect(ephemeral.history).toEqual(expect.any(Array));
+        } finally {
+            connection.disconnectWebSocket();
+        }
+    });
 });

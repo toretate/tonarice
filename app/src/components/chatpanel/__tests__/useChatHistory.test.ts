@@ -122,4 +122,23 @@ describe('useChatHistory.ts のテスト', () => {
         // 通常セッションに戻る
         expect(history.sessions.value[0].isSecret).toBeFalsy();
     });
+
+    it('loadHistory_selectionScopeを受信すると認証済み履歴として扱い401時は解除すること', async () => {
+        vi.mocked(fetch)
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => ({ enabled: true, selectionScope: 'scope-hash', sessions: [] })
+            } as Response)
+            .mockResolvedValueOnce({ ok: false, status: 401 } as Response);
+
+        const history = useChatHistory(vi.fn());
+        expect(history.hasAuthenticatedHistory.value).toBe(false);
+
+        await history.loadHistory();
+        expect(history.hasAuthenticatedHistory.value).toBe(true);
+
+        await history.loadHistory();
+        expect(history.hasAuthenticatedHistory.value).toBe(false);
+    });
 });

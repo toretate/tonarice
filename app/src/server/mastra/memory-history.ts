@@ -3,6 +3,7 @@ import { createMemoryIdentity } from './memory-store';
 import { createChatSessionTitle } from '../../utils/chat-session-title';
 import { getChatDatabase } from './chat-sequence';
 import type { LearningMetadata } from './learning-jobs';
+import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 
 export interface HistoryScope {
     userId: string;
@@ -69,9 +70,14 @@ export async function listMemorySessions(memory: Memory, userId: string, mascotI
         const messages = stored.flatMap(message => {
             const { displayId, attachments } = message.content.metadata ?? {};
             if (typeof displayId !== 'number' || (message.role !== 'user' && message.role !== 'assistant')) return [];
+            const raw = rawMemoryMessageText(message);
+            const cleaned = message.role === 'assistant' ? stripModelThoughtBlocks(raw) : raw;
             return [{
                 id: displayId, sender: message.role === 'user' ? 'user' : 'mascot',
-                text: memoryMessageText(message), timestamp: message.createdAt.getTime(),
+                text: message.role === 'assistant' && !cleaned && raw.trim()
+                    ? '（応答を生成できませんでした）'
+                    : cleaned,
+                timestamp: message.createdAt.getTime(),
                 ...(Array.isArray(attachments) ? { attachments } : {})
             }];
         }).sort((a, b) => a.id - b.id);
@@ -79,8 +85,13 @@ export async function listMemorySessions(memory: Memory, userId: string, mascotI
     }))).filter(session => session !== null).sort((a, b) => b.timestamp - a.timestamp);
 }
 
-export function memoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
+function rawMemoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
     return message.content.parts.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
+}
+
+export function memoryMessageText(message: Awaited<ReturnType<typeof listMemoryMessages>>[number]): string {
+    const raw = rawMemoryMessageText(message);
+    return message.role === 'assistant' ? stripModelThoughtBlocks(raw) : raw;
 }
 
 const busyThreads = new Set<string>();

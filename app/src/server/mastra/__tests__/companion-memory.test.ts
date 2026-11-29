@@ -223,3 +223,23 @@ test('canOfferCompanionNudge_継続セッションも最後の発話から6時�
     expect(canOfferCompanionNudge(now - 6 * 60 * 60000 + 1, now)).toBe(false);
     expect(canOfferCompanionNudge(now - 6 * 60 * 60000, now)).toBe(true);
 });
+
+test('runLearningOnce_応答の先頭に思考ブロックが付いてもJSONを解析して抽出できる', async () => {
+    const { dir, scope } = setup('thought-json', 'owner-thought-json');
+    const store = createMemoryStore(join(fixture.dir, 'thought-json-db'));
+    try {
+        await appendMemoryTurn(store.memory, scope, {
+            userId: 501, assistantId: 502, message: '紅茶はアールグレイが好きです', reply: '覚えたよ',
+            learning: learningMetadata(scope.userId, scope.mascotId, 'lmstudio', 'gemma-4', undefined, true, Date.now() - 3600000)
+        });
+        const db = (await getChatDatabase(store.memory))!;
+        vi.mocked(generateText).mockReset().mockResolvedValueOnce({
+            text: '<|channel>thought\nユーザーの好みをJSONで出力する。\n<channel|>```json\n[{"kind":"user","key":"好みの紅茶","text":"アールグレイが好き","sourceIndexes":[1]}]\n```'
+        } as Awaited<ReturnType<typeof generateText>>);
+        await runLearningOnce(db, new AbortController().signal);
+        expect(await learningStatus(db, scope.userId, scope.mascotId)).toEqual([]);
+        expect(readFileSync(join(dir, 'user.md'), 'utf8')).toContain('アールグレイが好き');
+    } finally {
+        await store.storage.close();
+    }
+});
