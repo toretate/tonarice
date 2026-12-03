@@ -107,6 +107,7 @@ work/<owner_id>/<project_id>/
 - **Step 2 (`StructureEstimator`)**: `local`（オフライン既定）、`gemini`、`openai`、`openrouter`、`lmstudio`、`ollama`、`openai-compatible`（`--base-url`, `--api-key-env`, `--coord-space` 指定で任意の GLM / VLM を差し替え可能）。
 - **Step 3 (`NofaceGenerator`)**: `local`（オフライン既定）、`gemini`（Gemini 画像編集 API）、`openai`（OpenAI Images Edit API）、`comfyui`（ローカル ComfyUI HTTP API。既定は Qwen Image 2.1 ワークフロー、任意で `--workflow` による API 形式 JSON・`:` 区切りノード ID `--comfy-image-node` / `--comfy-prompt-node` / `--comfy-seed-node`・`--seed` 指定に対応）。外部・ローカル画像編集はいずれも顔枠外ピクセルを 100% 元画像で固定する Pixel-lock 合成により、`outerDiffRgbaScore == 0.0` を保証する。
 - **Step 3 最小 2 層分離 (`FrontHairSeparator`)**: `local`（オフライン既定・Lab 色差＋額クラウン連結成分抽出）、`manual`（外部前髪 PNG / マスク PNG）、`comfyui-seethrough`（ComfyUI `SeeThrough` ワークフロー実行または `--psd` 読み込み）。標準 Z 順契約を `body (z=10) < head_noface (z=20) < eyes/mouth (z=30) < [eyebrows behind_front_hair: z=35] < front_hair (z=40) < [eyebrows sandwich_translucent/overlay_translucent: z=50]` として定義し、前髪分離が難しい素材向けに `overlay_translucent`（透け眉重畳）・`face_patch`（顔領域差分パッチ）のフォールバックモードも保持する。
+- **Step 4 Lite モード (`build-lite-diff`)**: 原画台紙固定のまま局所 4 枚透過差分（`eyes_half.png`, `eyes_closed.png`, `mouth_small.png`, `mouth_wide.png`）を抽出・管理するモード。`triptych`（横並び 3 コマ画像から SIFT/AKAZE + 固定マスク ECC でサブピクセル位置合わせ＋Lab 色調補正）と `manual`（個別画像指定、半目/大開口は自動合成可）を提供し、目・口マスクの相互排他、通常状態 `open+closed` の原画画素完全一致、3×3 全 9 パターンでのマスク外 RGBA 差分ゼロ (`passed == True`)、および独立 2 トラック時刻表（160ms 瞬き＋WAV RMS ヒステリシス口パク）を検証する。
 
 | サブコマンド | 役割 | 主な生成物・診断 PNG |
 |---|---|---|
@@ -118,6 +119,7 @@ work/<owner_id>/<project_id>/
 | `generate-noface` | `NofaceGenerator` で顔枠外画素 100% 固定（Pixel-lock）でのっぺらぼう生成（`--provider local\|gemini\|openai\|comfyui`、`--workflow` / `--comfy-*-node` / `--seed` 対応） | `head_noface.png`, `body.png`（または `full_noface.png`）, `step3_noface_diff.png` |
 | `retouch-noface` | 座標＋半径ストローク（`brush` / `eraser`）を手動適用 | 更新後のっぺらぼう画像, `step3_noface_diff.png` |
 | `separate-layers` | `FrontHairSeparator` で前髪＋ベース顔の最小 2 層分離と眉 Z 順設定（`--provider local\|manual\|comfyui-seethrough`、`--eyebrow-mode`） | `head_noface.png`, `front_hair.png`, `body.png`, `seethrough_parts/*`, `seethrough_layers/*`, `step3_layers_preview.png` |
+| `build-lite-diff` | 原画台紙固定＋局所 4 枚透過差分（目・口独立 2 トラック）生成と 3×3 画素一致検品（`--provider triptych\|manual`、`--wav`、`--strict-qa`） | `lite_parts/{eyes_half,eyes_closed,mouth_small,mouth_wide,eye_mask,mouth_mask}.png`, `lite_parts/lite_manifest.json`, `lite_3x3_matrix.png`, `lite_timeline_strip.png`, `lite_preview.webp`, `lite_preview.html` |
 
 ---
 
