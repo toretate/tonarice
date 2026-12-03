@@ -2,8 +2,8 @@ import { defineEventHandler, getQuery } from 'h3';
 import { beginGoogleLogin, parseLoginState } from '../../utils/better-auth-login';
 
 export default defineEventHandler(event => {
-    const state = getQuery(event).cli_state;
-    if (state === undefined) return beginGoogleLogin();
+    const { cli_state: state, view } = getQuery(event);
+    if (state === undefined) return beginGoogleLogin({ returnToEditor: view === 'mascot-editor' });
 
     const value = parseLoginState(state);
     return new Response(`<!doctype html><html lang="ja"><meta charset="utf-8">

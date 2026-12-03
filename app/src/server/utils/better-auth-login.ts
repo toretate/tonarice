@@ -9,7 +9,14 @@ export function parseLoginState(value: unknown): string {
     return value;
 }
 
-export async function beginGoogleLogin(state?: string, requestOrigin?: string, confirmationCode?: unknown) {
+interface GoogleLoginOptions {
+    state?: string;
+    requestOrigin?: string;
+    confirmationCode?: unknown;
+    returnToEditor?: boolean;
+}
+
+export async function beginGoogleLogin({ state, requestOrigin, confirmationCode, returnToEditor }: GoogleLoginOptions = {}) {
     const { auth } = await getBetterAuth();
     const origin = new URL(auth.options.baseURL as string).origin;
     if (state && requestOrigin !== origin) throw createError({ statusCode: 403 });
@@ -17,7 +24,8 @@ export async function beginGoogleLogin(state?: string, requestOrigin?: string, c
         throw createError({ statusCode: 400, message: '確認コードが一致しないか、ログイン要求が期限切れです。' });
     }
 
-    const callbackURL = state ? `/api/auth/cli/finish?state=${state}` : '/';
+    const browserPath = returnToEditor ? '/mascot-editor/' : '/';
+    const callbackURL = state ? `/api/auth/cli/finish?state=${state}` : browserPath;
     try {
         const response = await auth.api.signInSocial({
             body: {

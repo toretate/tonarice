@@ -3,5 +3,9 @@ import { beginGoogleLogin, parseLoginState } from '../../utils/better-auth-login
 
 export default defineEventHandler(async event => {
     const body = await readBody(event);
-    return beginGoogleLogin(parseLoginState(body?.state), getHeader(event, 'origin'), body?.confirmationCode);
+    return beginGoogleLogin({
+        state: parseLoginState(body?.state),
+        requestOrigin: getHeader(event, 'origin'),
+        confirmationCode: body?.confirmationCode
+    });
 });

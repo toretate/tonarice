@@ -70,6 +70,12 @@ export default defineNuxtConfig({
 
     // Nitro サーバー（バックエンド）の設定
     nitro: {
+        publicAssets: [{
+            dir: path.resolve(__dirname, '../mascot-editor/public'),
+            baseURL: '/mascot-editor',
+            maxAge: 0,
+            fallthrough: false
+        }],
         // バックエンド API や WebSocket サーバーを Nitro 上で動作させる
         experimental: {
             websocket: true

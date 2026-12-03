@@ -40,6 +40,20 @@ describe('dev-nuxt-options', () => {
         assert.equal(explicit.childEnv.NITRO_PORT, '3020');
     });
 
+    it('resolveDevNuxtOptions_エディタ起動時だけNitroに専用入口を指定する', () => {
+        const normal = resolveDevNuxtOptions([], 'C:/work/app', { TONARICE_MASCOT_EDITOR: '1' });
+        assert.equal(normal.mascotEditor, false);
+        assert.equal(normal.childEnv.TONARICE_MASCOT_EDITOR, '0');
+
+        const editor = resolveDevNuxtOptions(
+            ['--mascot-editor', '--port', '3021'],
+            'C:/work/app'
+        );
+        assert.equal(editor.mascotEditor, true);
+        assert.equal(editor.childEnv.TONARICE_MASCOT_EDITOR, '1');
+        assert.deepEqual(editor.nuxtArgs, ['--port', '3021']);
+    });
+
     it('resolveDevNuxtOptions_隔離ストレージ起動時にポート未指定を拒否し明示ポートを必須にする', () => {
         assert.throws(
             () => resolveDevNuxtOptions(['--isolated-storage'], 'C:/work/app', {}),

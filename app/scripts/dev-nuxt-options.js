@@ -36,10 +36,15 @@ export function resolveDevNuxtOptions(argv, projectDir, env = process.env) {
     let explicitPort = null;
     let host = null;
     let isolatedMode = false;
+    let mascotEditor = false;
     let isolatedPathArg = '';
 
     for (let index = 0; index < argv.length; index++) {
         const arg = argv[index];
+        if (arg === '--mascot-editor') {
+            mascotEditor = true;
+            continue;
+        }
         if (arg === '--isolated-storage') {
             if (isolatedMode) {
                 throw new Error('--isolated-storage は複数回指定できません。');
@@ -97,7 +102,11 @@ export function resolveDevNuxtOptions(argv, projectDir, env = process.env) {
         nuxtArgs.push(arg);
     }
 
-    const childEnv = { ...env, TONARICE_ISOLATED_SERVER: '0' };
+    const childEnv = {
+        ...env,
+        TONARICE_ISOLATED_SERVER: '0',
+        TONARICE_MASCOT_EDITOR: mascotEditor ? '1' : '0'
+    };
     let port = explicitPort;
     if (port === null) {
         port = resolveServerPort(env);
@@ -131,6 +140,7 @@ export function resolveDevNuxtOptions(argv, projectDir, env = process.env) {
         host,
         childEnv,
         isolatedStorage,
+        mascotEditor,
         trackProcessFile: !isolatedMode
     };
 }

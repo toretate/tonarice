@@ -134,3 +134,21 @@ it('googleCallback_無効または未確認のCLIログイン要求に400を返�
     expect(callback.headers.get('set-auth-token')).toBeNull();
     expect(callback.headers.get('set-cookie')).toBeNull();
 });
+
+
+it.each([
+    ['', '/'],
+    ['?view=mascot-editor', '/mascot-editor/'],
+    ['?view=https%3A%2F%2Felsewhere.example.test', '/']
+])('ブラウザログイン 指定がエディタのときだけ戻り先を切り替える（%s）', async (query, callbackURL) => {
+    const authURL = 'https://accounts.google.com/o/oauth2/v2/auth';
+    signInSocial.mockResolvedValueOnce(Response.json({ url: authURL }));
+    const app = toWebHandler(createApp().use(createRouter().get('/api/auth/login', loginPage)));
+
+    const response = await app(new Request('http://localhost:3000/api/auth/login' + query));
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toBe(authURL);
+    expect(signInSocial).toHaveBeenLastCalledWith(expect.objectContaining({
+        body: { provider: 'google', callbackURL, errorCallbackURL: callbackURL }
+    }));
+});
