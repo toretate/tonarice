@@ -106,6 +106,7 @@ work/<owner_id>/<project_id>/
 ### 4.3 差し替え可能なプロバイダインタフェース
 - **Step 2 (`StructureEstimator`)**: `local`（オフライン既定）、`gemini`、`openai`、`openrouter`、`lmstudio`、`ollama`、`openai-compatible`（`--base-url`, `--api-key-env`, `--coord-space` 指定で任意の GLM / VLM を差し替え可能）。
 - **Step 3 (`NofaceGenerator`)**: `local`（オフライン既定）、`gemini`（Gemini 画像編集 API）、`openai`（OpenAI Images Edit API）、`comfyui`（ローカル ComfyUI HTTP API。既定は Qwen Image 2.1 ワークフロー、任意で `--workflow` による API 形式 JSON・`:` 区切りノード ID `--comfy-image-node` / `--comfy-prompt-node` / `--comfy-seed-node`・`--seed` 指定に対応）。外部・ローカル画像編集はいずれも顔枠外ピクセルを 100% 元画像で固定する Pixel-lock 合成により、`outerDiffRgbaScore == 0.0` を保証する。
+- **Step 3 最小 2 層分離 (`FrontHairSeparator`)**: `local`（オフライン既定・Lab 色差＋額クラウン連結成分抽出）、`manual`（外部前髪 PNG / マスク PNG）、`comfyui-seethrough`（ComfyUI `SeeThrough` ワークフロー実行または `--psd` 読み込み）。標準 Z 順契約を `body (z=10) < head_noface (z=20) < eyes/mouth (z=30) < [eyebrows behind_front_hair: z=35] < front_hair (z=40) < [eyebrows sandwich_translucent/overlay_translucent: z=50]` として定義し、前髪分離が難しい素材向けに `overlay_translucent`（透け眉重畳）・`face_patch`（顔領域差分パッチ）のフォールバックモードも保持する。
 
 | サブコマンド | 役割 | 主な生成物・診断 PNG |
 |---|---|---|
@@ -116,6 +117,7 @@ work/<owner_id>/<project_id>/
 | `set-structure` | 顔枠・首ピボット・分割モード・漫符アンカーを数値更新 | `step2_structure_grid.png` |
 | `generate-noface` | `NofaceGenerator` で顔枠外画素 100% 固定（Pixel-lock）でのっぺらぼう生成（`--provider local\|gemini\|openai\|comfyui`、`--workflow` / `--comfy-*-node` / `--seed` 対応） | `head_noface.png`, `body.png`（または `full_noface.png`）, `step3_noface_diff.png` |
 | `retouch-noface` | 座標＋半径ストローク（`brush` / `eraser`）を手動適用 | 更新後のっぺらぼう画像, `step3_noface_diff.png` |
+| `separate-layers` | `FrontHairSeparator` で前髪＋ベース顔の最小 2 層分離と眉 Z 順設定（`--provider local\|manual\|comfyui-seethrough`、`--eyebrow-mode`） | `head_noface.png`, `front_hair.png`, `body.png`, `seethrough_parts/*`, `seethrough_layers/*`, `step3_layers_preview.png` |
 
 ---
 
