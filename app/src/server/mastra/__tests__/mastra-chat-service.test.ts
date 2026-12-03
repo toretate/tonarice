@@ -3,6 +3,8 @@ import { createMockModel } from '@mastra/core/test-utils/llm-mock';
 import { MastraChatService } from '../mastra-chat-service';
 import { resetMastraRuntimeForTest } from '../runtime';
 import { GenerationBudget } from '../generation-budget';
+import { isContextLimitError } from '../../utils/context-limit-error';
+import { resolveContextBudget } from '../thread-summary';
 
 describe('MastraChatService.generateResponseのテスト', () => {
     it('generateResponse_中断後にAgentが空で終了しても代替文を正常応答として返さないこと', async () => {
@@ -274,5 +276,83 @@ describe('MastraChatService.generateResponseのテスト', () => {
 
         expect(reply).toBe('タスク「牛乳を買う」を追加しました。');
         expect(reply).not.toContain('<|channel>');
+    });
+
+    it('generateResponse_構造化reasoningパートを除外しつつ本文中のcloseタグ例を保持すること', async () => {
+        const model = createMockModel({ mockText: '未使用', version: 'v2' });
+        vi.spyOn(model as { doGenerate: (options: unknown) => Promise<unknown> }, 'doGenerate').mockResolvedValue({
+            content: [
+                { type: 'reasoning', text: '内部の推論ステップです。' },
+                { type: 'text', text: '解説: 終了タグの例として </think> を使うことがあります。' }
+            ],
+            finishReason: 'stop',
+            usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+            warnings: []
+        });
+
+        const reply = await MastraChatService.generateResponse({
+            message: 'タグの例を教えて',
+            systemPrompt: '親しみやすく返答',
+            resolvedModel: model,
+            engine: 'openai',
+            modelId: 'gpt-4o-mini'
+        });
+
+        expect(reply).toBe('解説: 終了タグの例として </think> を使うことがあります。');
+        expect(reply).not.toContain('内部の推論ステップ');
+    });
+
+    it('generateResponse_入力残量の境界値で出力枠をクランプし残量0以下なら生成前に拒否すること', async () => {
+        const systemPrompt = 'S'.repeat(6000);
+        const zeroModel = createMockModel({ mockText: '呼ばれない', version: 'v2' });
+        const zeroSpy = vi.spyOn(zeroModel as { doGenerate: (options: unknown) => Promise<unknown> }, 'doGenerate');
+        const zeroOverflowMessage = 'M'.repeat(650);
+        let caught: unknown;
+        try {
+            await MastraChatService.generateResponse({
+                message: zeroOverflowMessage,
+                systemPrompt,
+                resolvedModel: zeroModel,
+                engine: 'lmstudio',
+                modelId: 'gemma-4',
+                maxOutputTokens: 2048
+            });
+        } catch (error) {
+            caught = error;
+        }
+        expect(isContextLimitError(caught)).toBe(true);
+        expect(zeroSpy).not.toHaveBeenCalled();
+
+        for (const remainingTarget of [1, 127, 128]) {
+            const basePlan = resolveContextBudget({
+                engine: 'lmstudio',
+                systemPrompt,
+                message: 'x',
+                maxOutputTokens: 2048
+            });
+            const fillBytes = basePlan.total - (basePlan.inputCost - 1) - remainingTarget;
+            const fitMessage = 'A'.repeat(fillBytes);
+            const expectedPlan = resolveContextBudget({
+                engine: 'lmstudio',
+                systemPrompt,
+                message: fitMessage,
+                maxOutputTokens: 2048
+            });
+            expect(expectedPlan.total - expectedPlan.inputCost).toBe(remainingTarget);
+            expect(expectedPlan.inputCost + expectedPlan.maxOutputTokens + expectedPlan.budget).toBeLessThanOrEqual(expectedPlan.total);
+
+            const fitModel = createMockModel({ mockText: '境界応答', version: 'v2' });
+            const doGenerate = vi.spyOn(fitModel as { doGenerate: (options: { maxOutputTokens?: number }) => Promise<unknown> }, 'doGenerate');
+            const reply = await MastraChatService.generateResponse({
+                message: fitMessage,
+                systemPrompt,
+                resolvedModel: fitModel,
+                engine: 'lmstudio',
+                modelId: 'gemma-4',
+                maxOutputTokens: 2048
+            });
+            expect(reply).toBe('境界応答');
+            expect(doGenerate.mock.calls[0]?.[0]?.maxOutputTokens).toBe(remainingTarget);
+        }
     });
 });

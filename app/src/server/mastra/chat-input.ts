@@ -12,6 +12,7 @@ import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 export interface MastraChatHistoryItem {
     sender?: string;
     text?: string;
+    sanitized?: boolean;
 }
 
 export interface MastraChatAttachment {
@@ -35,7 +36,7 @@ export function buildMastraChatMessages(
         const raw = typeof item.text === 'string'
             ? (options.isLmStudio ? stripNoThinkDirective(item.text) : item.text.trim())
             : '';
-        const text = item.sender === 'user' ? raw : stripModelThoughtBlocks(raw);
+        const text = item.sender === 'user' || item.sanitized ? raw : stripModelThoughtBlocks(raw);
         if (!text) continue;
         messages.push({
             role: item.sender === 'user' ? 'user' : 'assistant',

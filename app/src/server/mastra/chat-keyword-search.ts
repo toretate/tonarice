@@ -13,6 +13,9 @@ export interface KeywordHit {
     title?: string;
 }
 
+const SEARCH_INDEX_VERSION = 2;
+const MAX_HIT_TEXT_CHARS = 600;
+const MAX_TOOL_RESULTS_CHARS = 3600;
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
 const wordSegments = new Intl.Segmenter('ja', { granularity: 'word' });
 const ignored = new Set(['これ', 'それ', '前', 'どこ', 'いつ', '何', '教え', '探し', 'ます', 'する', 'した', '最初', '前回', 'について']);
@@ -29,7 +32,8 @@ async function initializeSearch(tx: ChatTransaction) {
     await executeChatSql(tx, `
         CREATE TABLE IF NOT EXISTS tonarice_keyword_checkpoint (
             resource_id TEXT PRIMARY KEY,
-            seq INTEGER NOT NULL
+            seq INTEGER NOT NULL,
+            version INTEGER NOT NULL DEFAULT 2
         );
         CREATE TABLE IF NOT EXISTS tonarice_keyword_document (
             seq INTEGER PRIMARY KEY,
@@ -64,13 +68,37 @@ async function initializeSearch(tx: ChatTransaction) {
             UPDATE tonarice_keyword_checkpoint SET seq = 0 WHERE resource_id = OLD."resourceId";
         END;
     `);
+    const checkpointInfo = await tx.execute('PRAGMA table_info(tonarice_keyword_checkpoint)');
+    const checkpointColumns = new Set(checkpointInfo.rows.map(column => String(column.name)));
+    if (!checkpointColumns.has('version')) {
+        await tx.execute('ALTER TABLE tonarice_keyword_checkpoint ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+        // 旧版スキーマで思考テキスト混入のまま作られた索引を破棄して再構築する。
+        await tx.execute('DELETE FROM tonarice_keyword_document');
+    }
+    const outdated = await tx.execute({
+        sql: 'SELECT resource_id FROM tonarice_keyword_checkpoint WHERE version < ?',
+        args: [SEARCH_INDEX_VERSION]
+    });
+    if (outdated.rows.length > 0) {
+        await tx.execute({
+            sql: 'DELETE FROM tonarice_keyword_document WHERE resource_id IN (SELECT resource_id FROM tonarice_keyword_checkpoint WHERE version < ?)',
+            args: [SEARCH_INDEX_VERSION]
+        });
+        await tx.execute({
+            sql: 'UPDATE tonarice_keyword_checkpoint SET seq = 0, version = ? WHERE version < ?',
+            args: [SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION]
+        });
+    }
 }
 
 function sourceText(content: string, role?: string) {
     try {
-        const value = JSON.parse(content) as { parts?: { type: string; text?: string }[] };
+        const value = JSON.parse(content) as {
+            parts?: { type: string; text?: string }[];
+            metadata?: { sanitized?: boolean };
+        };
         const text = value.parts?.flatMap(part => part.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n') ?? '';
-        return role === 'assistant' ? stripModelThoughtBlocks(text) : text;
+        return role === 'assistant' && value.metadata?.sanitized !== true ? stripModelThoughtBlocks(text) : text;
     } catch { return ''; }
 }
 
@@ -109,10 +137,10 @@ async function indexResource(tx: ChatTransaction, resource: string, signal?: Abo
     }
     await tx.execute({
         sql: `
-            INSERT INTO tonarice_keyword_checkpoint (resource_id, seq) VALUES (?, ?)
-            ON CONFLICT(resource_id) DO UPDATE SET seq = MAX(seq, excluded.seq)
+            INSERT INTO tonarice_keyword_checkpoint (resource_id, seq, version) VALUES (?, ?, ?)
+            ON CONFLICT(resource_id) DO UPDATE SET seq = MAX(seq, excluded.seq), version = excluded.version
         `,
-        args: [resource, seq]
+        args: [resource, seq, SEARCH_INDEX_VERSION]
     });
 }
 
@@ -124,10 +152,11 @@ export async function searchConversationKeywords(
     terms: string[],
     signal?: AbortSignal
 ): Promise<KeywordHit[]> {
-    if (!terms.length) return [];
+    const normalizedTerms = terms.map(normalize).filter(Boolean);
+    if (!normalizedTerms.length) return [];
     const { resource } = createMemoryIdentity(owner, mascot, 'search', false);
-    const long = terms.filter(term => [...term].length >= 3);
-    const short = terms.filter(term => [...term].length < 3);
+    const long = normalizedTerms.filter(term => [...term].length >= 3);
+    const short = normalizedTerms.filter(term => [...term].length < 3);
     const deadline = performance.now() + 1200;
     return withChatTransaction(db, 'write', async tx => {
         signal?.throwIfAborted();
@@ -144,32 +173,116 @@ export async function searchConversationKeywords(
             where.push('(' + short.map(() => 'instr(d.normalized, ?) > 0').join(' OR ') + ')');
             args.push(...short);
         }
-        // 索引の内容は返さず、同じスコープに残る原文を照合して返す。
-        const score = terms.map(() => '(instr(d.normalized, ?) > 0)').join(' + ');
+        // 索引の内容は返さず、サニタイズ済みの原文で再照合・順位付けして返す。
+        const score = normalizedTerms.map(() => '(instr(d.normalized, ?) > 0)').join(' + ');
         const rowsResult = await tx.execute({
             sql: `
-                SELECT d.message_id AS id, m.role, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
+                SELECT d.seq, d.message_id AS id, m.role, m.content, t.title, json_extract(t.metadata, '$.sessionId') AS session_id,
                     ${score} AS matches
                 FROM tonarice_keyword_document d
                 JOIN "${TABLE_MESSAGES}" m ON m.id = d.message_id AND m.thread_id = d.thread_id AND m."resourceId" = d.resource_id
                 JOIN "${TABLE_THREADS}" t ON t.id = d.thread_id AND t."resourceId" = d.resource_id
                 WHERE d.resource_id = ? AND d.thread_id <> ? AND (${where.join(' OR ')})
-                ORDER BY matches DESC, d.seq DESC LIMIT 8
+                ORDER BY matches DESC, d.seq DESC LIMIT 24
             `,
-            args: [...terms, resource, currentThread, ...args]
+            args: [...normalizedTerms, resource, currentThread, ...args]
         });
-        return rowsResult.rows.map((row): KeywordHit => ({
-            kind: 'conversation',
-            id: String(row.id),
-            text: sourceText(String(row.content), String(row.role)).slice(0, 600),
-            title: typeof row.title === 'string' ? row.title : undefined,
-            sessionId: typeof row.session_id === 'string' ? row.session_id : undefined
-        }));
+        return rowsResult.rows
+            .map(row => {
+                const cleaned = sourceText(String(row.content), String(row.role));
+                const normalizedCleaned = normalize(cleaned);
+                const actualMatches = normalizedTerms.reduce(
+                    (sum, term) => sum + (normalizedCleaned.includes(term) ? 1 : 0),
+                    0
+                );
+                return {
+                    seq: Number(row.seq),
+                    actualMatches,
+                    hit: {
+                        kind: 'conversation' as const,
+                        id: String(row.id),
+                        text: cleaned.slice(0, 600),
+                        title: typeof row.title === 'string' ? row.title : undefined,
+                        sessionId: typeof row.session_id === 'string' ? row.session_id : undefined
+                    }
+                };
+            })
+            .filter(entry => entry.hit.text.length > 0 && entry.actualMatches > 0)
+            .sort((a, b) => b.actualMatches - a.actualMatches || b.seq - a.seq)
+            .slice(0, 8)
+            .map(entry => entry.hit);
     });
 }
 
+function findFirstMatchOffset(text: string, terms: readonly string[]): number {
+    const lower = text.toLowerCase();
+    let best = -1;
+    for (const term of terms) {
+        if (!term) continue;
+        const index = lower.indexOf(term.toLowerCase());
+        if (index >= 0 && (best < 0 || index < best)) best = index;
+    }
+    if (best >= 0) return best;
+    for (let index = 0; index < text.length; index++) {
+        const window = normalize(text.slice(index, index + 64));
+        if (terms.some(term => term && window.includes(term))) return index;
+    }
+    return 0;
+}
+
+/** 検索語周辺のコンテキストを最大文字数以内に抜粋する。 */
+function excerptMatchingText(text: string, terms: readonly string[], maxChars = MAX_HIT_TEXT_CHARS): string {
+    if (maxChars <= 0) return '';
+    if (text.length <= maxChars) return text;
+    if (maxChars === 1) return '…';
+
+    const matchIndex = findFirstMatchOffset(text, terms);
+    const leadContext = Math.floor(maxChars * 0.25);
+    let start = Math.max(0, matchIndex - leadContext);
+    if (start > 0 && start < text.length) {
+        const code = text.charCodeAt(start);
+        if (code >= 0xDC00 && code <= 0xDFFF) start++;
+    }
+
+    if (start + maxChars >= text.length) {
+        const tailStart = Math.max(0, text.length - (maxChars - 1));
+        const adjusted = tailStart > 0 && text.charCodeAt(tailStart) >= 0xDC00 && text.charCodeAt(tailStart) <= 0xDFFF
+            ? tailStart + 1
+            : tailStart;
+        return (adjusted > 0 ? '…' : '') + text.slice(adjusted);
+    }
+
+    const prefix = start > 0 ? '…' : '';
+    const sliceLen = maxChars - prefix.length - 1;
+    let end = Math.min(text.length, start + sliceLen);
+    if (end > start && end < text.length && text.charCodeAt(end - 1) >= 0xD800 && text.charCodeAt(end - 1) <= 0xDBFF) {
+        end--;
+    }
+    return prefix + text.slice(start, end) + '…';
+}
+
+/** 検索ツール全体の返却文字数を上限内に収める。 */
+export function limitKeywordHits(hits: readonly KeywordHit[], maxTotalChars = MAX_TOOL_RESULTS_CHARS): KeywordHit[] {
+    const limited: KeywordHit[] = [];
+    let remaining = maxTotalChars;
+    for (const hit of hits) {
+        if (remaining <= 0) break;
+        if (hit.text.length <= remaining) {
+            limited.push(hit);
+            remaining -= hit.text.length;
+            continue;
+        }
+        if (remaining >= 64) {
+            limited.push({ ...hit, text: excerptMatchingText(hit.text, [], remaining) });
+        }
+        break;
+    }
+    return limited;
+}
+
 export function searchSharedKeywords(owner: string, terms: string[]): KeywordHit[] {
-    if (!terms.length) return [];
+    const normalizedTerms = terms.map(normalize).filter(Boolean);
+    if (!normalizedTerms.length) return [];
     const memos: KeywordHit[] = searchMemosFromDb(owner).map(item => ({
         kind: 'memo', id: item.id, text: item.content ?? ''
     }));
@@ -178,7 +291,13 @@ export function searchSharedKeywords(owner: string, terms: string[]): KeywordHit
     }));
     return [memos, tasks].flatMap(source => source.map(item => {
         const text = normalize(item.text);
-        return { item, score: terms.filter(term => text.includes(term)).length };
-    }).filter(item => item.score).sort((a, b) => b.score - a.score).slice(0, 4)
-        .map(({ item }) => ({ ...item, text: item.text.slice(0, 600) })));
+        const matches = normalizedTerms.reduce((count, term) => count + (text.includes(term) ? 1 : 0), 0);
+        return matches ? { item, matches } : [];
+    }).flat())
+        .sort((a, b) => b.matches - a.matches)
+        .slice(0, 8)
+        .map(entry => ({
+            ...entry.item,
+            text: excerptMatchingText(entry.item.text, normalizedTerms, MAX_HIT_TEXT_CHARS)
+        }));
 }

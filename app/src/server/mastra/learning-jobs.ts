@@ -9,7 +9,8 @@ import { stripModelThoughtBlocks } from '../utils/model-thought-sanitizer';
 import { resolveMastraChatModel } from './model-resolver';
 import { getChatDatabase, readChatSequence, type ChatDatabase } from './chat-sequence';
 import { createMemoryIdentity, getMemoryStore } from './memory-store';
-import { getCompanionState, purgeCompanionSources, readCompanionSnapshot, updateCompanionMemory } from './companion-memory';
+import { getCompanionState, purgeCompanionSources, readCompanionSnapshot, updateCompanionMemory, withCompanionMascotLock } from './companion-memory';
+import { isMemoryThreadBusy } from './memory-history';
 import { broadcastToUser } from '../utils/user-connections';
 import { canCommitLearningBatch, claimLearningBatch, finishLearningBatch, latestLearningModel, type LearningEvidence } from './learning-queue';
 import type { MemorySource } from './companion-state';
@@ -43,17 +44,19 @@ export function learningMetadata(userId: string, mascotId: string, engine: Learn
 }
 
 export async function refreshCompanionSources(db: ChatDatabase, userId: string, mascotId: string) {
-    const { resource } = createMemoryIdentity(userId, mascotId, 'scope', false);
-    const result = await db.execute({
-        sql: `
-            SELECT j.source_id AS id FROM tonarice_learning_jobs j
-            JOIN "${TABLE_MESSAGES}" m ON m.id = j.source_id AND m.thread_id = j.thread_id
-            JOIN "${TABLE_THREADS}" t ON t.id = j.thread_id
-            WHERE j.user_id = ? AND j.mascot_id = ? AND t."resourceId" = ? AND m."resourceId" = ?
-        `,
-        args: [userId, mascotId, resource, resource]
+    await withCompanionMascotLock(userId, mascotId, async () => {
+        const { resource } = createMemoryIdentity(userId, mascotId, 'scope', false);
+        const result = await db.execute({
+            sql: `
+                SELECT j.source_id AS id FROM tonarice_learning_jobs j
+                JOIN "${TABLE_MESSAGES}" m ON m.id = j.source_id AND m.thread_id = j.thread_id
+                JOIN "${TABLE_THREADS}" t ON t.id = j.thread_id
+                WHERE j.user_id = ? AND j.mascot_id = ? AND t."resourceId" = ? AND m."resourceId" = ?
+            `,
+            args: [userId, mascotId, resource, resource]
+        });
+        purgeCompanionSources(userId, mascotId, new Set(result.rows.map(row => String(row.id))));
     });
-    purgeCompanionSources(userId, mascotId, new Set(result.rows.map(row => String(row.id))));
 }
 
 function resolveLearningModel(owner: string, selection: LearningModel) {
@@ -127,18 +130,22 @@ export async function runLearningOnce(db: ChatDatabase, signal: AbortSignal) {
             const evidence = selected ? batch.evidence.filter((_item, index) => selected.has(index + 1)) : batch.evidence;
             return { ...candidate, source: sourceOf(evidence) };
         });
-        if (signal.aborted || !await canCommitLearningBatch(db, batch, generation, chosen)) {
-            return await finish('pending', 60000);
-        }
-        const status = updateCompanionMemory(user_id, mascot_id, snapshot.version, sourceOf(batch.evidence), changes);
-        if (status === 'conflict' || status === 'gone') await finish('pending', 60000);
-        else {
+        await withCompanionMascotLock(user_id, mascot_id, async () => {
+            if (signal.aborted || isMemoryThreadBusy(thread_id) || !await canCommitLearningBatch(db, batch, generation, chosen)) {
+                await finish('pending', 60000);
+                return;
+            }
+            const status = updateCompanionMemory(user_id, mascot_id, snapshot.version, sourceOf(batch.evidence), changes);
+            if (status === 'conflict' || status === 'gone') {
+                await finish('pending', 60000);
+                return;
+            }
             await finish(status === 'updated' ? 'done' : status);
             if (status === 'updated') {
                 const revision = getCompanionState(user_id, mascot_id)?.revision;
                 if (revision) broadcastToUser(user_id, 'companion-memory-updated', { mascotId: mascot_id, id: revision.id });
             }
-        }
+        });
     } catch (error) {
         const statusCode = typeof error === 'object' && error !== null && 'statusCode' in error ? error.statusCode : undefined;
         const credentials = statusCode === 401 || statusCode === 403;

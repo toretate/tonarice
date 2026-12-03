@@ -2,6 +2,7 @@ import { createError, defineEventHandler, readBody } from 'h3';
 import { getMemoryStore } from '../mastra/memory-store';
 import { deleteMemoryMessage, deleteMemoryThread, lockMemoryThread, memoryMessageId } from '../mastra/memory-history';
 import { refreshSharedCompanionSources } from '../mastra/learning-jobs';
+import { withCompanionMascotLock } from '../mastra/companion-memory';
 
 export default defineEventHandler(async event => {
     const userId = event.context.user?.id;
@@ -16,10 +17,12 @@ export default defineEventHandler(async event => {
     const release = lockMemoryThread(scope);
     if (!release) throw createError({ statusCode: 409, statusMessage: 'Conversation is busy' });
     try {
-        const { memory } = getMemoryStore();
-        if (body.kind === 'thread') await deleteMemoryThread(memory, scope);
-        else await deleteMemoryMessage(memory, scope, memoryMessageId(scope, body.messageId));
-        await refreshSharedCompanionSources(userId, scope.mascotId);
+        await withCompanionMascotLock(userId, scope.mascotId, async () => {
+            const { memory } = getMemoryStore();
+            if (body.kind === 'thread') await deleteMemoryThread(memory, scope);
+            else await deleteMemoryMessage(memory, scope, memoryMessageId(scope, body.messageId));
+            await refreshSharedCompanionSources(userId, scope.mascotId);
+        });
         return { success: true };
     } finally {
         release();

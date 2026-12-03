@@ -9,6 +9,7 @@ import { Memory } from '@mastra/memory';
 import { LibSQLStore } from '@mastra/libsql';
 import { createMemoryIdentity, createMemoryStore } from '../memory-store';
 import { appendMemoryTurn, deleteMemoryMessage, deleteMemoryThread, listMemoryMessages, listMemorySessions, lockMemoryThread, memoryMessageId, memoryMessageText } from '../memory-history';
+import { buildMastraChatMessages } from '../chat-input';
 
 describe('Mastra Memory の永続化検証', () => {
     it('appendMemoryTurn_DBを開き直しても履歴を表示でき削除が保存先に反映されること', async () => {
@@ -157,6 +158,31 @@ describe('Mastra Memory の永続化検証', () => {
                 { id: 1002, text: '2つ目の質問' },
                 { id: 1003, text: '（応答を生成できませんでした）' }
             ]);
+
+            // サニタイズ済みで保存された応答の閉じタグ例は再読込・再送でも削られないこと。
+            const sanitizedScope = { userId: 'owner', mascotId: 'mascot', sessionId: 'sanitized-preserve', isSecret: false };
+            await appendMemoryTurn(memory, sanitizedScope, {
+                userId: 2000,
+                assistantId: 2001,
+                message: '例を教えて',
+                reply: 'この説明</think>は残るべき',
+                sanitized: true
+            });
+            const sanitizedStored = await listMemoryMessages(memory, sanitizedScope);
+            expect(sanitizedStored.map(memoryMessageText)).toEqual([
+                '例を教えて',
+                'この説明</think>は残るべき'
+            ]);
+            const allSessions = await listMemorySessions(memory, 'owner', 'mascot');
+            const preserved = allSessions.find(session => session.id === 'sanitized-preserve');
+            expect(preserved?.messages.map(item => item.text)).toEqual([
+                '例を教えて',
+                'この説明</think>は残るべき'
+            ]);
+            const rebuilt = buildMastraChatMessages('続けて', [{ sender: 'mascot', text: 'この説明</think>は残るべき', sanitized: true }]);
+            expect(rebuilt).toEqual(expect.arrayContaining([
+                expect.objectContaining({ role: 'assistant', content: 'この説明</think>は残るべき' })
+            ]));
         } finally {
             await storage.close();
         }

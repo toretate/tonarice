@@ -21,7 +21,7 @@ import { requestToolApproval, respondToolApproval } from '../mastra/tool-approva
 import { claimMutation } from '../mastra/mutation-claim';
 import { addUserConnection, removeUserConnection, broadcastToUser, trackSessionConnection } from '../utils/user-connections';
 import { GenerationBudget } from '../mastra/generation-budget';
-import { prepareThreadContext } from '../mastra/thread-summary';
+import { prepareThreadContext, resolveContextBudget, selectHistoryForPrompt } from '../mastra/thread-summary';
 import type { LanguageModel } from 'ai';
 import { learningMetadata, refreshSharedCompanionSources } from '../mastra/learning-jobs';
 import { buildCompanionContext, canOfferCompanionNudge } from '../mastra/companion-context';
@@ -325,6 +325,28 @@ export default defineWebSocketHandler({
                         repetitionPenalty,
                         enableThinking
                     });
+                    let externalToolExecuted = false;
+                    let companionContext: string | undefined;
+                    const userConversation = prompt.mode === 'normal' || prompt.mode === 'radio';
+                    if (learnedMemoryAvailable && mascotId && userId !== 'anonymous' && (userConversation || prompt.mode === 'active_talk')) {
+                        try {
+                            const companion = buildCompanionContext(userId, mascotId, prompt.mode === 'active_talk'
+                                || (memoryTurn.kind === 'persistent' && canOfferCompanionNudge(memoryTurn.lastActivityAt)));
+                            companionContext = companion?.input;
+                            nudgeToken = companion?.token;
+                        } catch { console.warn('[記憶] 伴走コンテキストを読み込めませんでした。'); }
+                    }
+                    const contextBudget = resolveContextBudget({
+                        engine: resolved.engine,
+                        systemPrompt: prompt.systemPrompt,
+                        message,
+                        attachments,
+                        companionContext,
+                        maxOutputTokens
+                    });
+                    if (contextBudget.maxOutputTokens <= 0) {
+                        throw new Error('context_length_exceeded: 入力がモデルのコンテキスト上限を超過しています');
+                    }
                     const context = memoryTurn.kind === 'persistent' && memoryTurn.context
                         ? await prepareThreadContext({
                             ...memoryTurn.context,
@@ -339,21 +361,11 @@ export default defineWebSocketHandler({
                                 }).resolvedModel
                                 : resolved.resolvedModel) as LanguageModel,
                             engine: resolved.engine,
-                            message, attachments, systemPrompt: prompt.systemPrompt, maxOutputTokens, signal: generationBudget.signal,
+                            message, attachments, companionContext, systemPrompt: prompt.systemPrompt, maxOutputTokens, signal: generationBudget.signal,
                             maySummarize: resolved.engine !== 'lmstudio' || resolved.modelId !== 'unspecified'
                         })
                         : undefined;
-                    let externalToolExecuted = false;
-                    let companionContext: string | undefined;
-                    const userConversation = prompt.mode === 'normal' || prompt.mode === 'radio';
-                    if (learnedMemoryAvailable && mascotId && userId !== 'anonymous' && (userConversation || prompt.mode === 'active_talk')) {
-                        try {
-                            const companion = buildCompanionContext(userId, mascotId, prompt.mode === 'active_talk'
-                                || (memoryTurn.kind === 'persistent' && canOfferCompanionNudge(memoryTurn.lastActivityAt)));
-                            companionContext = companion?.input;
-                            nudgeToken = companion?.token;
-                        } catch { console.warn('[記憶] 伴走コンテキストを読み込めませんでした。'); }
-                    }
+                    const fallbackHistory = memoryTurn.kind === 'persistent' ? memoryTurn.history : history;
                     reply = await MastraChatService.generateResponse({
                         message,
                         systemPrompt: prompt.systemPrompt,
@@ -362,8 +374,8 @@ export default defineWebSocketHandler({
                         modelId: resolved.modelId,
                         temperature,
                         frequencyPenalty,
-                        maxOutputTokens,
-                        history: context?.history ?? (memoryTurn.kind === 'persistent' ? memoryTurn.history : history),
+                        maxOutputTokens: contextBudget.maxOutputTokens,
+                        history: context?.history ?? selectHistoryForPrompt(fallbackHistory ?? [], contextBudget.budget),
                         conversationSummary: context?.summary,
                         companionContext,
                         keywordSearchScope: enableTools && memoryTurn.kind === 'persistent' && memoryTurn.context
@@ -401,7 +413,7 @@ export default defineWebSocketHandler({
                         const learning = userConversation
                             ? learningMetadata(userId, mascotId, resolved.engine, resolved.modelId, lmstudioEndpoint, !externalToolExecuted)
                             : undefined;
-                        await memoryTurn.save(message, reply.replace(/\[TIMER:.*?\]/gi, '').replace(/\[\w+\]/g, '').trim(), attachments, learning);
+                        await memoryTurn.save(message, reply.replace(/\[TIMER:.*?\]/gi, '').replace(/\[\w+\]/g, '').trim(), attachments, learning, true);
                     }
                     nudgeSucceeded = !generationBudget.signal.aborted;
                 } catch (aiError) {

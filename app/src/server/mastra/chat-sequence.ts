@@ -65,6 +65,7 @@ async function initialize({ storage, client }: { storage: LibSQLStore; client: C
                 thread_id TEXT PRIMARY KEY,
                 generation INTEGER NOT NULL DEFAULT 0,
                 covered_seq INTEGER NOT NULL DEFAULT 0,
+                covered_offset INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS tonarice_learning_jobs (
@@ -109,22 +110,33 @@ async function initialize({ storage, client }: { storage: LibSQLStore; client: C
             BEGIN
                 DELETE FROM tonarice_learning_jobs WHERE source_id = OLD.id;
             END;
-            CREATE TRIGGER IF NOT EXISTS tonarice_chat_delete AFTER DELETE ON "${TABLE_MESSAGES}"
+        `);
+        const contextInfo = await tx.execute('PRAGMA table_info(tonarice_chat_context)');
+        const contextColumns = new Set(contextInfo.rows.map(column => String(column.name)));
+        if (!contextColumns.has('covered_offset')) {
+            await tx.execute('ALTER TABLE tonarice_chat_context ADD COLUMN covered_offset INTEGER NOT NULL DEFAULT 0');
+        }
+        // 既存 DB のトリガーでも covered_offset をリセットできるよう再定義する。
+        await executeChatSql(tx, `
+            DROP TRIGGER IF EXISTS tonarice_chat_delete;
+            DROP TRIGGER IF EXISTS tonarice_chat_update;
+            DROP TRIGGER IF EXISTS tonarice_chat_thread_delete;
+            CREATE TRIGGER tonarice_chat_delete AFTER DELETE ON "${TABLE_MESSAGES}"
             BEGIN
                 DELETE FROM tonarice_chat_sequence WHERE message_id = OLD.id;
                 INSERT INTO tonarice_chat_context (thread_id, generation) VALUES (OLD.thread_id, 1)
-                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, summary = '';
+                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, covered_offset = 0, summary = '';
             END;
-            CREATE TRIGGER IF NOT EXISTS tonarice_chat_update AFTER UPDATE OF content ON "${TABLE_MESSAGES}"
+            CREATE TRIGGER tonarice_chat_update AFTER UPDATE OF content ON "${TABLE_MESSAGES}"
             WHEN OLD.content IS NOT NEW.content
             BEGIN
                 INSERT INTO tonarice_chat_context (thread_id, generation) VALUES (OLD.thread_id, 1)
-                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, summary = '';
+                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, covered_offset = 0, summary = '';
             END;
-            CREATE TRIGGER IF NOT EXISTS tonarice_chat_thread_delete AFTER DELETE ON "${TABLE_THREADS}"
+            CREATE TRIGGER tonarice_chat_thread_delete AFTER DELETE ON "${TABLE_THREADS}"
             BEGIN
                 INSERT INTO tonarice_chat_context (thread_id, generation) VALUES (OLD.id, 1)
-                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, summary = '';
+                ON CONFLICT(thread_id) DO UPDATE SET generation = generation + 1, covered_seq = 0, covered_offset = 0, summary = '';
             END;
         `);
         const info = await tx.execute('PRAGMA table_info(tonarice_learning_jobs)');
@@ -141,20 +153,21 @@ async function initialize({ storage, client }: { storage: LibSQLStore; client: C
     });
 }
 
-export interface ChatSequenceState { generation: number; coveredSeq: number; summary: string }
+export interface ChatSequenceState { generation: number; coveredSeq: number; coveredOffset?: number; summary: string }
 
 export async function readChatSequence(db: ChatDatabase, threadId: string) {
     return withChatTransaction(db, 'read', async tx => {
         const stateResult = await tx.execute({
-            sql: 'SELECT generation, covered_seq AS coveredSeq, summary FROM tonarice_chat_context WHERE thread_id = ?',
+            sql: 'SELECT generation, covered_seq AS coveredSeq, covered_offset AS coveredOffset, summary FROM tonarice_chat_context WHERE thread_id = ?',
             args: [threadId]
         });
         const stateRow = stateResult.rows[0];
         const state: ChatSequenceState = stateRow ? {
             generation: Number(stateRow.generation),
             coveredSeq: Number(stateRow.coveredSeq),
+            coveredOffset: Number(stateRow.coveredOffset ?? 0),
             summary: String(stateRow.summary ?? '')
-        } : { generation: 0, coveredSeq: 0, summary: '' };
+        } : { generation: 0, coveredSeq: 0, coveredOffset: 0, summary: '' };
         const sequenceResult = await tx.execute({
             sql: 'SELECT message_id AS id, seq FROM tonarice_chat_sequence WHERE thread_id = ? ORDER BY seq',
             args: [threadId]
@@ -169,16 +182,20 @@ export async function saveChatSummary(
     threadId: string,
     previous: ChatSequenceState,
     coveredSeq: number,
-    summary: string
+    summary: string,
+    coveredOffset = 0
 ): Promise<boolean> {
     const result = await db.execute({
         sql: `
-            INSERT INTO tonarice_chat_context (thread_id, generation, covered_seq, summary)
-            SELECT ?, ?, ?, ? WHERE ? = COALESCE((SELECT generation FROM tonarice_chat_context WHERE thread_id = ?), 0)
-            ON CONFLICT(thread_id) DO UPDATE SET covered_seq = excluded.covered_seq, summary = excluded.summary
-            WHERE generation = excluded.generation AND covered_seq = ?
+            INSERT INTO tonarice_chat_context (thread_id, generation, covered_seq, covered_offset, summary)
+            SELECT ?, ?, ?, ?, ? WHERE ? = COALESCE((SELECT generation FROM tonarice_chat_context WHERE thread_id = ?), 0)
+            ON CONFLICT(thread_id) DO UPDATE SET covered_seq = excluded.covered_seq, covered_offset = excluded.covered_offset, summary = excluded.summary
+            WHERE generation = excluded.generation AND covered_seq = ? AND covered_offset = ?
         `,
-        args: [threadId, previous.generation, coveredSeq, summary, previous.generation, threadId, previous.coveredSeq]
+        args: [
+            threadId, previous.generation, coveredSeq, coveredOffset, summary,
+            previous.generation, threadId, previous.coveredSeq, previous.coveredOffset ?? 0
+        ]
     });
     return result.rowsAffected === 1;
 }

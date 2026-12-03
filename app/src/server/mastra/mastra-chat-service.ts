@@ -7,6 +7,7 @@ import type { ToolStatusCallback } from './tool-observation';
 import { GenerationBudget } from './generation-budget';
 import type { KeywordSearchScope } from './chat-keyword-tool';
 import { cleanAgentStepsText } from '../utils/model-thought-sanitizer';
+import { resolveContextBudget } from './thread-summary';
 
 function stableValue(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(stableValue);
@@ -118,10 +119,18 @@ export class MastraChatService {
             authorizeSideEffect: params.authorizeSideEffect
         });
         const agent = getMastraRuntime().getAgentById(MASCOT_AGENT_ID);
+        const { maxOutputTokens: effectiveMaxOutputTokens } = resolveContextBudget({
+            engine: params.engine,
+            systemPrompt: params.systemPrompt,
+            message: params.message,
+            attachments: params.attachments,
+            companionContext: params.companionContext,
+            maxOutputTokens: params.maxOutputTokens
+        });
         const modelSettings = {
             temperature: params.temperature ?? 0.7,
             frequencyPenalty: params.frequencyPenalty ?? 0,
-            maxOutputTokens: params.maxOutputTokens ?? 2048
+            maxOutputTokens: effectiveMaxOutputTokens
         };
         const budget = params.generationBudget ?? new GenerationBudget(params.abortSignal);
         const abortSignal = budget.signal;
@@ -129,6 +138,9 @@ export class MastraChatService {
         console.info(`[MastraChatService] ${params.engine}との通信を開始`);
         try {
             abortSignal.throwIfAborted();
+            if (effectiveMaxOutputTokens <= 0) {
+                throw new Error('context_length_exceeded: 入力がモデルのコンテキスト上限を超過しています');
+            }
             const response = await agent.generate(buildMastraChatMessages(
                 params.message,
                 params.history,
@@ -156,7 +168,7 @@ export class MastraChatService {
             abortSignal.throwIfAborted();
             console.info(`[MastraChatService] ${params.engine}との通信が完了 (${Date.now() - startedAt} ms)`);
 
-            const cleanedText = cleanAgentStepsText(response);
+            const cleanedText = cleanAgentStepsText(response, { engine: params.engine });
             if (cleanedText) return cleanedText;
 
             const toolResultFallback = buildToolResultFallback((response as { toolResults?: unknown }).toolResults);

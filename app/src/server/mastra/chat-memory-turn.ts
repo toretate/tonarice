@@ -18,7 +18,7 @@ type MemoryTurn = { kind: 'transient' } | { kind: 'rejected'; message: string } 
     lastActivityAt?: number;
     context: { db: ChatDatabase; threadId: string; state: ChatSequenceState; messages: OrderedChatMessage[] } | undefined;
     savedReply: string | undefined;
-    save: (message: string, reply: string, attachments: unknown, learning?: LearningMetadata) => Promise<void>;
+    save: (message: string, reply: string, attachments: unknown, learning?: LearningMetadata, sanitized?: boolean) => Promise<void>;
     release: () => void;
 };
 
@@ -69,7 +69,11 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
             .flatMap(item => {
                 const text = memoryMessageText(item);
                 if (item.role === 'assistant' && !text) return [];
-                return [{ sender: item.role === 'user' ? 'user' : 'mascot', text }];
+                return [{
+                    sender: item.role === 'user' ? 'user' : 'mascot',
+                    text,
+                    ...(item.role === 'assistant' ? { sanitized: true } : {})
+                }];
             })
             .slice(-10);
         const { thread: threadId } = createMemoryIdentity(scope.userId, scope.mascotId, scope.sessionId, false);
@@ -82,7 +86,12 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
                 if (!item || item.id === currentUserMessageId || (item.role !== 'assistant' && item.role !== 'user')) return [];
                 const text = memoryMessageText(item);
                 if (item.role === 'assistant' && !text) return [];
-                return [{ ...entry, sender: item.role === 'user' ? 'user' : 'mascot', text }];
+                return [{
+                    ...entry,
+                    sender: item.role === 'user' ? 'user' : 'mascot',
+                    text,
+                    ...(item.role === 'assistant' ? { sanitized: true } : {})
+                }];
             })
         } : undefined;
         return {
@@ -93,12 +102,12 @@ export async function openChatMemoryTurn(userId: string, input: MemoryTurnInput)
             savedReply: previousReply
                 ? (memoryMessageText(previousReply) || 'ごめんね、うまく応答を作れなかったみたい…。もう一度話しかけてくれる？')
                 : undefined,
-            save: (message, reply, attachments, learning) => appendMemoryTurn(memory, scope, {
+            save: (message, reply, attachments, learning, sanitized = true) => appendMemoryTurn(memory, scope, {
                 userId: memoryUserMessageId,
                 assistantId: memoryAssistantMessageId,
                 message,
                 reply,
-                attachments: selectAttachments(attachments), learning
+                attachments: selectAttachments(attachments), learning, sanitized
             }),
             release
         };

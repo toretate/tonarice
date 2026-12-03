@@ -1,6 +1,6 @@
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
-import { keywordTerms, searchConversationKeywords, searchSharedKeywords } from './chat-keyword-search';
+import { keywordTerms, limitKeywordHits, searchConversationKeywords, searchSharedKeywords } from './chat-keyword-search';
 import type { ChatDatabase } from './chat-sequence';
 import { isOwnedMascot } from '../utils/mascot-prompts';
 import { observeTool } from './tool-observation';
@@ -19,7 +19,7 @@ export const mastraKeywordSearchTool = createTool({
                 const terms = keywordTerms(query);
                 const results = await searchConversationKeywords(scope.db, scope.owner, scope.mascot, scope.currentThread, terms, abortSignal);
                 abortSignal?.throwIfAborted();
-                return { results: [...results, ...searchSharedKeywords(scope.owner, terms)] };
+                return { results: limitKeywordHits([...results, ...searchSharedKeywords(scope.owner, terms)]) };
             } catch {
                 console.warn('[記憶検索] 検索を完了できませんでした。');
                 return { results: [], unavailable: true };

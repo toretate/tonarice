@@ -1,9 +1,49 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { USERS_DIR } from '../utils/paths';
 import { isOwnedMascot } from '../utils/mascot-prompts';
 import { useMascotFiles, type MascotFiles } from '../utils/mascot-file-transaction';
 import { readPulse, reconcileRemovedBlocks, serializePulse, sourceExists, type CompanionItem, type Delta, type MemoryCandidate, type MemorySource, type PulseState } from './companion-state';
+
+const companionLockContext = new AsyncLocalStorage<Set<string>>();
+const companionLockQueue = new Map<string, Promise<void>>();
+
+/**
+ * 同一利用者・マスコットに対する伴走記憶の更新と履歴削除・ソース再同期を直列化する。
+ * 同一の非同期コンテキスト内でのネスト呼び出しはデッドロックを防ぐため再入を許可する。
+ */
+export async function withCompanionMascotLock<T>(
+    owner: string,
+    mascot: string,
+    task: () => Promise<T>
+): Promise<T> {
+    const key = `${owner}\0${mascot}`;
+    const held = companionLockContext.getStore();
+    if (held?.has(key)) {
+        return task();
+    }
+
+    const previous = companionLockQueue.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>(resolve => {
+        release = resolve;
+    });
+    const chained = previous.catch(() => undefined).then(() => current);
+    companionLockQueue.set(key, chained);
+
+    await previous.catch(() => undefined);
+    const nextHeld = new Set(held);
+    nextHeld.add(key);
+    try {
+        return await companionLockContext.run(nextHeld, task);
+    } finally {
+        release();
+        if (companionLockQueue.get(key) === chained) {
+            companionLockQueue.delete(key);
+        }
+    }
+}
 
 const day = 86400000;
 const docs = ['user.md', 'memory.md', 'pulse.json'] as const;

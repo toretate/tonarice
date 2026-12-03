@@ -45,4 +45,95 @@ describe('model-thought-sanitizerのテスト', () => {
             steps: [{ text: undefined }]
         })).toBe('本文のみ');
     });
+
+    it('stripModelThoughtBlocks_コード例や説明文中のタグで直前本文を消さず構造化推論を優先すること', () => {
+        const inlineExample = 'XMLの終了タグには </think> を使います。';
+        expect(stripModelThoughtBlocks(inlineExample)).toBe(inlineExample);
+
+        const backtickExample = '開始タグと対になる `<\/think>` を書いてください。';
+        expect(stripModelThoughtBlocks(backtickExample)).toBe(backtickExample);
+
+        const fencedExample = '次の手順で書きます:\n```xml\n<think>例</think>\n```\n以上です。';
+        expect(stripModelThoughtBlocks(fencedExample)).toBe(fencedExample);
+
+        expect(stripModelThoughtBlocks('この説明</think>は残るべき', { engine: 'openai' })).toBe('この説明</think>は残るべき');
+        expect(stripModelThoughtBlocks('この説明</think>は残るべき', { engine: 'gemini' })).toBe('この説明</think>は残るべき');
+
+        expect(cleanAgentStepsText({
+            steps: [{
+                content: [
+                    { type: 'reasoning', text: '非表示にすべき推論' },
+                    { type: 'text', text: 'テンプレート例では </think> を使います。' }
+                ]
+            }]
+        })).toBe('テンプレート例では </think> を使います。');
+    });
+
+    it('stripModelThoughtBlocks_空行を挟む複数段落のThinkingProcessを除去し応答段落だけ残すこと', () => {
+        const multiParagraph = [
+            'Thinking Process:',
+            '',
+            '1. まず質問の意図を整理する。',
+            '',
+            '2. 挨拶を含めて自然に答える。',
+            '',
+            '**Draft:** こんにちは！',
+            '',
+            'こんにちは！今日はいい天気だね。',
+            '',
+            '何かお手伝いできることはある？'
+        ].join('\n');
+
+        expect(stripModelThoughtBlocks(multiParagraph)).toBe(
+            'こんにちは！今日はいい天気だね。\n\n何かお手伝いできることはある？'
+        );
+
+        const truncatedThinking = [
+            'Thinking Process:',
+            '',
+            '1. まず意図を確認する。',
+            '',
+            '2. 条件を順番に確認する。'
+        ].join('\n');
+
+        expect(stripModelThoughtBlocks(truncatedThinking)).toBe('');
+    });
+
+    it('stripModelThoughtBlocks_文中の対タグと自由文のみのThinkingProcessを適切に処理すること', () => {
+        expect(stripModelThoughtBlocks('前置き<think>内部思考</think>回答', { engine: 'openai' })).toBe('前置き回答');
+        expect(stripModelThoughtBlocks('前置き<think>内部思考</think>回答', { engine: 'gemini' })).toBe('前置き回答');
+        expect(stripModelThoughtBlocks('前置き<think>内部思考</think>回答', { engine: 'lmstudio' })).toBe('前置き回答');
+
+        const freeformOnly = [
+            'Thinking Process:',
+            '',
+            '前提を確認する。',
+            '',
+            'この条件も比較する。'
+        ].join('\n');
+        expect(stripModelThoughtBlocks(freeformOnly, { engine: 'lmstudio' })).toBe('');
+
+        const outlineWithTrailingThought = [
+            'Thinking Process:',
+            '',
+            '1. 質問の条件を整理する。',
+            '',
+            'この条件も比較する。',
+            '',
+            'こんにちは！順番に見ていくね。'
+        ].join('\n');
+        expect(stripModelThoughtBlocks(outlineWithTrailingThought, { engine: 'lmstudio' }))
+            .toBe('こんにちは！順番に見ていくね。');
+
+        const explicitDelimiter = [
+            'Thinking Process:',
+            '',
+            '条件を比較して方針を決める。',
+            '',
+            '---',
+            '',
+            '結論はこちらです。'
+        ].join('\n');
+        expect(stripModelThoughtBlocks(explicitDelimiter, { engine: 'lmstudio' })).toBe('結論はこちらです。');
+    });
 });

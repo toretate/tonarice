@@ -1,5 +1,5 @@
 import { afterAll, expect, test, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateText } from 'ai';
@@ -7,7 +7,7 @@ import { createMemoryStore } from '../memory-store';
 import { appendMemoryTurn, deleteMemoryMessage, memoryMessageId } from '../memory-history';
 import { getChatDatabase } from '../chat-sequence';
 import { learningMetadata, learningStatus, refreshCompanionSources, runLearningOnce } from '../learning-jobs';
-import { editCompanionState, finishCompanionNudge, getCompanionState, readCompanionSnapshot, reserveCompanionContext, updateCompanionMemory } from '../companion-memory';
+import { editCompanionState, finishCompanionNudge, getCompanionState, readCompanionSnapshot, reserveCompanionContext, updateCompanionMemory, withCompanionMascotLock } from '../companion-memory';
 import { writeUserMascotMemory, writeUserMascotPrompts } from '../../utils/mascot-prompts';
 import { broadcastToUser } from '../../utils/user-connections';
 import { canOfferCompanionNudge } from '../companion-context';
@@ -239,6 +239,94 @@ test('runLearningOnce_応答の先頭に思考ブロックが付いてもJSONを
         await runLearningOnce(db, new AbortController().signal);
         expect(await learningStatus(db, scope.userId, scope.mascotId)).toEqual([]);
         expect(readFileSync(join(dir, 'user.md'), 'utf8')).toContain('アールグレイが好き');
+    } finally {
+        await store.storage.close();
+    }
+});
+
+test('runLearningOnce_確定直前に元発言の削除と同期が並行しても削除済み記憶を再登録しない', async () => {
+    const { dir, scope } = setup('delete-race', 'owner-delete-race');
+    const store = createMemoryStore(join(fixture.dir, 'delete-race-db'));
+    try {
+        await appendMemoryTurn(store.memory, scope, {
+            userId: 601,
+            assistantId: 602,
+            message: '好きな飲み物は抹茶ラテです',
+            reply: '覚えておくね',
+            learning: learningMetadata(scope.userId, scope.mascotId, 'lmstudio', 'test-model', undefined, true, Date.now() - 3600000)
+        });
+        const db = (await getChatDatabase(store.memory))!;
+        let deleteDone: Promise<void> | undefined;
+
+        vi.mocked(generateText).mockReset().mockImplementationOnce(async () => {
+            deleteDone = withCompanionMascotLock(scope.userId, scope.mascotId, async () => {
+                await deleteMemoryMessage(store.memory, scope, memoryMessageId(scope, 601));
+                await refreshCompanionSources(db, scope.userId, scope.mascotId);
+            });
+            return {
+                text: '[{"kind":"user","key":"好みの飲み物","text":"抹茶ラテが好き","sourceIndexes":[1]}]'
+            } as Awaited<ReturnType<typeof generateText>>;
+        });
+
+        await runLearningOnce(db, new AbortController().signal);
+        await deleteDone;
+
+        const userMd = existsSync(join(dir, 'user.md')) ? readFileSync(join(dir, 'user.md'), 'utf8') : '';
+        expect(userMd).not.toContain('抹茶ラテが好き');
+        expect(getCompanionState(scope.userId, scope.mascotId)?.revision).toBeUndefined();
+
+        // 先に学習が確定ロックを取得した状態で待機中に削除を開始し、ロック直列化で再登録されないことを検証する。
+        await appendMemoryTurn(store.memory, scope, {
+            userId: 603,
+            assistantId: 604,
+            message: '好きな季節は秋です',
+            reply: '秋がいいね',
+            learning: learningMetadata(scope.userId, scope.mascotId, 'lmstudio', 'test-model', undefined, true, Date.now() - 3600000)
+        });
+        let enteredCommitResolve!: () => void;
+        const enteredCommit = new Promise<void>(resolve => { enteredCommitResolve = resolve; });
+        let releaseCommitResolve!: () => void;
+        const releaseCommit = new Promise<void>(resolve => { releaseCommitResolve = resolve; });
+        let armCommitGate = false;
+        const originalTransaction = db.transaction.bind(db);
+        const txSpy = vi.spyOn(db, 'transaction').mockImplementation(async mode => {
+            const tx = await originalTransaction(mode);
+            if (armCommitGate && mode === 'read') {
+                armCommitGate = false;
+                enteredCommitResolve();
+                await releaseCommit;
+            }
+            return tx;
+        });
+
+        try {
+            vi.mocked(generateText).mockReset().mockImplementationOnce(async () => {
+                armCommitGate = true;
+                return {
+                    text: '[{"kind":"user","key":"好きな季節","text":"秋が好き","sourceIndexes":[1]}]'
+                } as Awaited<ReturnType<typeof generateText>>;
+            });
+            const learningPromise = runLearningOnce(db, new AbortController().signal);
+            await enteredCommit;
+
+            let deleteEnteredLock = false;
+            const deletePromise = withCompanionMascotLock(scope.userId, scope.mascotId, async () => {
+                deleteEnteredLock = true;
+                await deleteMemoryMessage(store.memory, scope, memoryMessageId(scope, 603));
+                await refreshCompanionSources(db, scope.userId, scope.mascotId);
+            });
+            await Promise.resolve();
+            expect(deleteEnteredLock).toBe(false);
+
+            releaseCommitResolve();
+            await Promise.all([learningPromise, deletePromise]);
+            expect(deleteEnteredLock).toBe(true);
+        } finally {
+            txSpy.mockRestore();
+        }
+        const userMdAfter = existsSync(join(dir, 'user.md')) ? readFileSync(join(dir, 'user.md'), 'utf8') : '';
+        expect(userMdAfter).not.toContain('秋が好き');
+        expect(getCompanionState(scope.userId, scope.mascotId)?.revision).toBeUndefined();
     } finally {
         await store.storage.close();
     }
