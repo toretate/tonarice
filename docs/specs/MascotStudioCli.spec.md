@@ -105,7 +105,7 @@ work/<owner_id>/<project_id>/
 
 ### 4.3 差し替え可能なプロバイダインタフェース
 - **Step 2 (`StructureEstimator`)**: `local`（オフライン既定）、`gemini`、`openai`、`openrouter`、`lmstudio`、`ollama`、`openai-compatible`（`--base-url`, `--api-key-env`, `--coord-space` 指定で任意の GLM / VLM を差し替え可能）。
-- **Step 3 (`NofaceGenerator`)**: `local`（オフライン既定）、`gemini`（Gemini 画像編集 API）、`openai`（OpenAI Images Edit API）。クラウド画像編集はいずれも顔枠外ピクセルを 100% 元画像で固定する Pixel-lock 合成により、`outerDiffRgbaScore == 0.0` を保証する。
+- **Step 3 (`NofaceGenerator`)**: `local`（オフライン既定）、`gemini`（Gemini 画像編集 API）、`openai`（OpenAI Images Edit API）、`comfyui`（ローカル ComfyUI HTTP API。既定は Qwen Image 2.1 ワークフロー、任意で `--workflow` による API 形式 JSON・`:` 区切りノード ID `--comfy-image-node` / `--comfy-prompt-node` / `--comfy-seed-node`・`--seed` 指定に対応）。外部・ローカル画像編集はいずれも顔枠外ピクセルを 100% 元画像で固定する Pixel-lock 合成により、`outerDiffRgbaScore == 0.0` を保証する。
 
 | サブコマンド | 役割 | 主な生成物・診断 PNG |
 |---|---|---|
@@ -114,7 +114,7 @@ work/<owner_id>/<project_id>/
 | `set-crop` | 切り抜き矩形を更新し Step 1 を再生成、下流を `stale` 化 | `step1_normalized.png`, `step1_crop_grid.png` |
 | `detect-structure` | `StructureEstimator` で顔枠・首ピボット・漫符アンカーを推定（`--provider local\|gemini\|openai\|openrouter\|lmstudio\|ollama\|openai-compatible`） | `step2_structure_grid.png` |
 | `set-structure` | 顔枠・首ピボット・分割モード・漫符アンカーを数値更新 | `step2_structure_grid.png` |
-| `generate-noface` | `NofaceGenerator` で顔枠外画素 100% 固定（Pixel-lock）でのっぺらぼう生成（`--provider local\|gemini\|openai`） | `head_noface.png`, `body.png`（または `full_noface.png`）, `step3_noface_diff.png` |
+| `generate-noface` | `NofaceGenerator` で顔枠外画素 100% 固定（Pixel-lock）でのっぺらぼう生成（`--provider local\|gemini\|openai\|comfyui`、`--workflow` / `--comfy-*-node` / `--seed` 対応） | `head_noface.png`, `body.png`（または `full_noface.png`）, `step3_noface_diff.png` |
 | `retouch-noface` | 座標＋半径ストローク（`brush` / `eraser`）を手動適用 | 更新後のっぺらぼう画像, `step3_noface_diff.png` |
 
 ---
