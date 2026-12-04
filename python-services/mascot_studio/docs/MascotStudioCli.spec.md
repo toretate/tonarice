@@ -2,6 +2,8 @@
 
 このドキュメントは、`tonarice` から切り出される次期マスコットエディタの制作データ（`project.json`）、Headless Python CLI（`mascot_studio`）、AI 検品用診断 PNG、座標系変換、制作 API の信頼境界、および本体への公開（`publish`）契約を定義します。
 
+> **ドキュメントルート**: `mascot_studio` 関連の仕様・方式検討・見本画像は `python-services/mascot_studio/docs/` 配下に集約しています（索引は [README.md](README.md) を参照）。
+
 ---
 
 ## 1. 既存 MVP の取り込み基準と回帰テスト基準
@@ -123,7 +125,20 @@ work/<owner_id>/<project_id>/
 
 ---
 
-## 5. `dist/` パッケージと `publish`（本体公開）の分離契約
+## 5. 全身多関節リグ・腕アニメーション構成モジュール（`mascot_studio` 拡張）
+
+全身パーツ分離および 2 ボーン腕・差し替え腕ワークフロー向けに、以下のモジュールを `python-services/mascot_studio/` 配下に配置します。
+
+| モジュール | 主な役割 |
+|---|---|
+| `body_rig.py` | 全身 ComfyUI See-Through 23 層から 10 体パーツ（`wing_r/l`, `torso`, `leg_r/l`, `arm_r/l`, `bottomwear`, `neck`, `back_hair`）を分離し、腰・首・四肢の階層合成と脚分割境界の孤立ノイズ除去（`_keep_largest_component`）を行う。 |
+| `arm_mesh_rig.py` | 方式 A（追加生成なし）用の 2 ボーン（肩＋肘）2D 腕軸整列メッシュスキニング（`ARM_BONE_DEFS`, `build_arm_mesh_grid`, `render_bent_arm_to_canvas`）。 |
+| `wave_arm_extractor.py` | 方式 B（アクション別差し替え腕）用に羽根なし上半身参照を作成し、生成画像から SIFT+ECC 整列・白背景抜き・静的シルエット除外・丸襟保護除去によって See-Through なしで `arm_r_wave.png` を抽出する。 |
+| `demo/` | `build_demo_v2.py`（5 表情 See-Through＋全身リグ＋方式 A/B 切替比較デモ HTML / コンタクトシート生成）、`run_preset_seethrough_workflow.py`（表情別 See-Through 順次実行）を格納する。 |
+
+---
+
+## 6. `dist/` パッケージと `publish`（本体公開）の分離契約
 
 - **`export`（ローカル出力）**:
     - `dist/manifest.json` には独立した `packageFormatVersion: 1`、`sourceProjectId`、`sourceRevision`、必須アセット一覧と `sha256` ハッシュ、および表示側の必要機能フラグ（`capabilities`: `headTilt`, `mangaSymbols`, `frontHairSandwich`, `webmAlpha`）を含めます。
