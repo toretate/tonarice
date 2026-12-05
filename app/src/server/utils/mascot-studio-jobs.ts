@@ -9,7 +9,7 @@ import {
 } from './mascot-studio-service';
 import { APP_ROOT, PYTHON_DIR } from './paths';
 
-export type StudioJobKind = 'generate-base' | 'generate-emotion' | 'generate-action' | 'reextract-emotions';
+export type StudioJobKind = 'generate-base' | 'generate-emotion' | 'generate-action' | 'reextract-emotions' | 'reextract-actions';
 export type StudioJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export interface StudioJobRecord {

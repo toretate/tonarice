@@ -13,7 +13,7 @@ import {
 } from '../../utils/mascot-studio-service';
 import { resolveMascotPath } from '../../utils/paths';
 
-const ALLOWED_KINDS = new Set<StudioJobKind>(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions']);
+const ALLOWED_KINDS = new Set<StudioJobKind>(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions', 'reextract-actions']);
 const ALLOWED_PROVIDERS = new Set(['gemini', 'local']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
 const MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/;
@@ -26,6 +26,7 @@ interface JobPostBody {
     emotionId?: unknown;
     emotionIds?: unknown;
     actionId?: unknown;
+    actionIds?: unknown;
     label?: unknown;
     prompt?: unknown;
     mouthSet?: unknown;
@@ -71,7 +72,8 @@ export default defineEventHandler(async (event) => {
         throw createError({ statusCode: 404, message: '指定したマスコットが見つかりません。' });
     }
 
-    const envFile = kind !== 'reextract-emotions' && provider === 'gemini' ? resolveDefaultEnvFile() : undefined;
+    const isReextract = kind === 'reextract-emotions' || kind === 'reextract-actions';
+    const envFile = !isReextract && provider === 'gemini' ? resolveDefaultEnvFile() : undefined;
     let cliArgs: string[] = [];
     let initialProgress = 'AI 生成ジョブを開始しました…';
 
@@ -122,6 +124,25 @@ export default defineEventHandler(async (event) => {
         cliArgs = ['reextract-emotions', '--rig-dir', paths.rigDir];
         for (const id of ids) cliArgs.push('--emotion', id);
         initialProgress = '保存済み AI 画像からパーツを再抽出しています…';
+    } else if (kind === 'reextract-actions') {
+        const { actionId, actionIds } = body || {};
+        if (actionIds !== undefined && (!Array.isArray(actionIds) || actionIds.length === 0 || actionId !== undefined)) {
+            throw createError({ statusCode: 400, message: '再登録するアクション ID が不正です。' });
+        }
+        const targets = (actionIds ?? (actionId === undefined ? [] : [actionId])) as unknown[];
+        const ids = new Set<string>();
+        for (const id of targets) {
+            if (typeof id !== 'string' || !isValidSlotId(id.trim())) {
+                throw createError({ statusCode: 400, message: '再登録するアクション ID が不正です。' });
+            }
+            ids.add(id.trim());
+        }
+        if (!fs.existsSync(paths.manifestPath)) {
+            throw createError({ statusCode: 404, message: '先に Step 1 でスロットリグを初期化してください。' });
+        }
+        cliArgs = ['reextract-actions', '--rig-dir', paths.rigDir];
+        for (const id of ids) cliArgs.push('--action', id);
+        initialProgress = '保存済みアクション画像から再登録しています…';
     } else if (kind === 'generate-emotion') {
         if (!fs.existsSync(paths.manifestPath)) {
             throw createError({ statusCode: 404, message: '先に Step 1 でスロットリグを初期化してください。' });
@@ -162,7 +183,7 @@ export default defineEventHandler(async (event) => {
         initialProgress = `アクション '${actionId}' を生成・顔ロック整列しています…`;
     }
 
-    if (kind !== 'reextract-emotions' && model) cliArgs.push('--model', model);
+    if (!isReextract && model) cliArgs.push('--model', model);
     if (envFile) cliArgs.push('--env-file', envFile);
 
     const job = startStudioJob({
