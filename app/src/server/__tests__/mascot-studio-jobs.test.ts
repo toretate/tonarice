@@ -110,6 +110,33 @@ describe('Mascot Studio Async AI Jobs API', () => {
         ).rejects.toMatchObject({ statusCode: 400 });
     });
 
+    it('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒否する', async () => {
+        const mascotDir = setupUserMascot('u1', 'm1');
+        const rigDir = path.join(mascotDir, 'slot_rig');
+        const post = (extra: Record<string, unknown>) => handlePostJob({
+            context: { user: { id: 'u1' } },
+            body: { mascotId: 'm1', kind: 'reextract-emotions', ...extra },
+        } as never);
+        const received: string[][] = [];
+        setStudioJobRunnerForTest((args) => {
+            received.push(args);
+            return { cancel: vi.fn() };
+        });
+
+        await expect(post({ emotionId: '../bad' })).rejects.toMatchObject({ statusCode: 400 });
+        await expect(post({ emotionId: 12 })).rejects.toMatchObject({ statusCode: 400 });
+        await expect(post({ emotionIds: ['normal', '../bad'] })).rejects.toMatchObject({ statusCode: 400 });
+        setupUserMascot('u1', 'no-rig', false);
+        await expect(post({ mascotId: 'no-rig' })).rejects.toMatchObject({ statusCode: 404 });
+        expect(received).toHaveLength(0);
+
+        const started = await post({ emotionIds: ['normal', 'amusement'] });
+        expect(started.job.kind).toBe('reextract-emotions');
+        expect(received[0]).toEqual([
+            'reextract-emotions', '--rig-dir', rigDir, '--emotion', 'normal', '--emotion', 'amusement',
+        ]);
+    });
+
     it('jobs_非同期ジョブの進捗更新と完了時リグ取得を返し所有者以外を拒否する', async () => {
         setupUserMascot('u1', 'm1', false);
 

@@ -53,6 +53,9 @@ export default defineEventHandler(async (event) => {
 
     const decodedSubpath = decodeURIComponent(subpath);
     const targetPath = resolveMascotPath(decodedSubpath);
+    if (targetPath.toLowerCase().split(path.sep).includes('ai_raw')) {
+        throw createError({ statusCode: 404, statusMessage: 'File not found' });
+    }
 
     // ディレクトリトラバーサル防止
     // プリセットの場合は ui/src/public/mascots (あるいは .output/public)
