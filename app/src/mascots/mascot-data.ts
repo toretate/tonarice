@@ -1,4 +1,5 @@
-import MascotAsset from "./mascot-asset"
+import type MascotAsset from "./mascot-asset";
+import type { MascotSlotRigRef } from "./slot-rig-types";
 
 /**
  * =========================
@@ -48,6 +49,12 @@ export default interface MascotData {
 
     /** 現在のポーズID */
     currentPoseId?: string;
+
+    /** 通常時（待機時）に使用する既定の表情ID */
+    defaultExpressionId?: string;
+
+    /** レガシー単一リグ向けの SlotAttachmentRig 参照情報 */
+    slotRig?: MascotSlotRigRef;
 
     /** マスコットAI設定 */
     aiConfig: MascotAiConfig;

@@ -9,9 +9,14 @@ export default defineNuxtConfig({
     compatibilityDate: '2024-11-01',
     app: {
         head: {
+            htmlAttrs: {
+                lang: 'ja',
+                translate: 'no',
+            },
             title: 'tonarice',
             meta: [
                 { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
+                { name: 'google', content: 'notranslate' },
                 { name: 'theme-color', content: '#171923' },
                 { name: 'apple-mobile-web-app-capable', content: 'yes' },
                 { name: 'apple-mobile-web-app-status-bar-style', content: 'black-translucent' },

@@ -1,18 +1,27 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, onUnmounted, watch, nextTick } from 'vue';
 import { MascotImageSetBuilder } from '../mascots/MascotImageSetBuilder';
+import { SlotRigRenderer } from '../mascots/SlotRigRenderer';
+import { resolveActiveSlotRigRef, resolveSlotRigSheetPath } from '../mascots/slot-rig-resolver';
+import type MascotAsset from '../mascots/mascot-asset';
+import type { SlotRigManifest } from '../mascots/slot-rig-types';
 import { useConfigStore } from '../store/config';
 import { useMascotStore } from '../store/mascot';
 import { normalizeTextForTts, stripResidualAsterisks } from '../utils/tts-normalizer';
 import { resolveMascotImageUrl } from '../utils/mascot-image-url';
 import { storeToRefs } from 'pinia';
+import MascotQuickControlBar from './mascot/MascotQuickControlBar.vue';
 import { Application, Container, Sprite, Assets, Texture } from 'pixi.js';
 
 const pixiCanvas = ref<HTMLCanvasElement | null>(null);
+const slotRigCanvas = ref<HTMLCanvasElement | null>(null);
+const isSlotRigActive = ref(false);
+const loadedSlotRigManifest = ref<SlotRigManifest | null>(null);
 let pixiApp: Application | null = null;
 let mascotContainer: Container | null = null;
 let bodySprite: Sprite | null = null;
 let expressionSprite: Sprite | null = null;
+let slotRigRenderer: SlotRigRenderer | null = null;
 
 // 画像かどうかの判定
 const isImage = (path: string | undefined | null): boolean => {
@@ -36,6 +45,8 @@ const resolveImageUrl = (path: string | undefined | null): string => {
 
 const isChatVisible = ref(false);
 const emotionClass = ref('');
+let emotionTimeoutId: NodeJS.Timeout | null = null;
+let isUnmounted = false;
 const isReady = ref(false); // 初期ロード完了フラグ
 const isAssetsLoading = ref(false); // アセットロード中フラグ
 
@@ -70,6 +81,7 @@ const {
 
 const {
     currentEmotion,
+    currentAction,
     isSpeaking
 } = storeToRefs(mascotStore);
 
@@ -92,10 +104,12 @@ let unsubscribeTimer: (() => void) | null = null;
 const isTransitioning = ref(false);
 let transitionTimeoutId: NodeJS.Timeout | null = null;
 let activeLoadCount = 0;
+let latestLoadPending = false;
 let retryTransformTimeoutId: NodeJS.Timeout | null = null;
 let retryTransformCount = 0;
 // ロード世代カウンター: 新しいロードが開始されたら古いロードの表示復帰をスキップする
 let loadGeneration = 0;
+let slotRigLoadGeneration = 0;
 let preloadGeneration = 0;
 let activeAssetUrls = new Set<string>();
 let preloadedAssetUrls = new Set<string>();
@@ -136,10 +150,18 @@ const triggerTransitionLock = () => {
     if (expressionSprite) expressionSprite.visible = false;
     if (transitionTimeoutId) clearTimeout(transitionTimeoutId);
     transitionTimeoutId = setTimeout(() => {
+        transitionTimeoutId = null;
         isTransitioning.value = false;
-        if (activeLoadCount === 0) {
-            // ロード完了済みパスが現在の描画パスと一致している場合のみ表示を復帰する
-            if (currentBodyPath.value === lastBodyPath && currentExpressionPath.value === lastExpressionPath) {
+        if (!latestLoadPending || activeLoadCount === 0) {
+            const activeRigKey = activeSlotRigKey.value?.key;
+            if (isSlotRigActive.value && lastSlotRigKey === (activeRigKey || '')) {
+                isAssetsLoading.value = false;
+            } else if (
+                currentBodyPath.value === lastBodyPath
+                && currentExpressionPath.value === lastExpressionPath
+                && (!activeRigKey || slotRigFallbackFailedKey === activeRigKey)
+            ) {
+                // ロード完了済みパスが現在の描画パスと一致している場合のみ表示を復帰する
                 isAssetsLoading.value = false;
                 if (bodySprite) bodySprite.visible = true;
                 if (expressionSprite) expressionSprite.visible = true;
@@ -261,6 +283,131 @@ const activePose = computed(() => {
         
     if (!targetId) return null;
     return mascot.assets.poses.find((p: any) => p.id === targetId) || null;
+});
+
+const availableOutfits = computed(() => (activeMascot.value?.assets?.outfits || []).map((outfit: MascotAsset) => ({
+    id: outfit.id,
+    name: outfit.name || outfit.id,
+    hasSlotRig: Boolean(outfit.slotRig?.manifestPath && String(outfit.slotRig.manifestPath).trim()),
+})));
+
+const availableActions = computed(() => {
+    if (isSlotRigActive.value) {
+        const actions = loadedSlotRigManifest.value?.actions;
+        if (!actions) return [];
+        const entries = Object.entries(actions).map(([id, entry]) => ({ id, label: entry?.label || id }));
+        const idleIndex = entries.findIndex(entry => entry.id === 'idle');
+        if (idleIndex > 0) entries.unshift(...entries.splice(idleIndex, 1));
+        return entries;
+    }
+
+    const poses = activeMascot.value?.assets?.poses;
+    if (!poses?.length) return [];
+    return [
+        { id: '', label: '通常立ち絵' },
+        ...poses.map((pose: MascotAsset) => ({ id: pose.id, label: pose.name || pose.id })),
+    ];
+});
+
+// 保存結果が確定するまで次の選択を待ち、ロールバックの競合を防ぐ。
+const isQuickSelectionSaving = ref(false);
+const saveQuickSelection = async (mascotId: string): Promise<boolean> => {
+    try {
+        if (!(await configStore.saveMascot(mascotId))) return false;
+    } catch {
+        return false;
+    }
+
+    if (window.electronAPI && !window.electronAPI.isWeb) {
+        try {
+            await configStore.saveConfig();
+        } catch {
+            console.warn('[MascotViewer] Electron への設定同期に失敗しました。');
+        }
+    }
+    return true;
+};
+
+// 明示的な待機選択を、旧来ポーズからの初期アクション復元より優先する。
+const idleSelectionMascotId = ref<string | null>(null);
+
+const handleSelectOutfit = async (outfitId: string) => {
+    const mascot = activeMascot.value;
+    if (!mascot || mascot.currentOutfitId === outfitId || isQuickSelectionSaving.value) return;
+
+    const prevOutfitId = mascot.currentOutfitId;
+    const prevActionId = currentAction.value;
+    const prevIdleMascotId = idleSelectionMascotId.value;
+    isQuickSelectionSaving.value = true;
+    try {
+        previewState.value = null;
+        mascot.currentOutfitId = outfitId;
+        idleSelectionMascotId.value = mascot.id;
+        mascotStore.setAction('idle');
+        if (!(await saveQuickSelection(mascot.id))) {
+            mascot.currentOutfitId = prevOutfitId;
+            if (activeMascot.value?.id === mascot.id) {
+                idleSelectionMascotId.value = prevIdleMascotId;
+                mascotStore.setAction(prevActionId);
+            }
+            console.warn('[MascotViewer] 衣装の選択を保存できなかったため、元の衣装に戻しました');
+        }
+    } finally {
+        isQuickSelectionSaving.value = false;
+    }
+};
+
+const handleSelectAction = async (actionId: string) => {
+    if (isQuickSelectionSaving.value) return;
+    const mascot = activeMascot.value;
+    if (isSlotRigActive.value) {
+        if (previewState.value?.poseId) {
+            previewState.value = { ...previewState.value, poseId: '' };
+        }
+        idleSelectionMascotId.value = !actionId || actionId === 'idle' ? mascot?.id ?? null : null;
+        mascotStore.setAction(actionId || 'idle');
+    } else if (mascot) {
+        const prevPoseId = mascot.currentPoseId;
+        const prevIdleMascotId = idleSelectionMascotId.value;
+        isQuickSelectionSaving.value = true;
+        try {
+            previewState.value = null;
+            mascot.currentPoseId = actionId || '';
+            idleSelectionMascotId.value = null;
+            if (!(await saveQuickSelection(mascot.id))) {
+                mascot.currentPoseId = prevPoseId;
+                if (activeMascot.value?.id === mascot.id) {
+                    idleSelectionMascotId.value = prevIdleMascotId;
+                }
+                console.warn('[MascotViewer] ポーズの選択を保存できなかったため、元のポーズに戻しました');
+            }
+        } finally {
+            isQuickSelectionSaving.value = false;
+        }
+    }
+};
+
+// アクティブな衣装・マスコットに紐づく SlotAttachmentRig 参照
+const activeSlotRigRef = computed(() => resolveActiveSlotRigRef(activeMascot.value, activeOutfit.value));
+
+const activeSlotRigKey = computed(() => {
+    const rigRef = activeSlotRigRef.value;
+    if (!rigRef) return null;
+    const manifestUrl = resolveImageUrl(rigRef.manifestPath);
+    const sheetImageUrlHint = rigRef.sheetImagePath ? resolveImageUrl(rigRef.sheetImagePath) : '';
+    return {
+        manifestUrl,
+        sheetImageUrlHint,
+        key: `${manifestUrl}::${sheetImageUrlHint}`,
+    };
+});
+
+// SlotRig 上で適用するアクションID（プレビュー > 明示アクション > currentPoseId > idle）
+const effectiveSlotRigActionId = computed(() => {
+    if (previewState.value?.poseId) return previewState.value.poseId;
+    if (currentAction.value && currentAction.value !== 'idle') return currentAction.value;
+    if (activeMascot.value?.id === idleSelectionMascotId.value) return 'idle';
+    return activeMascot.value?.currentPoseId || currentAction.value || 'idle';
 });
 
 const emotionMap: Record<string, string> = {
@@ -452,10 +599,11 @@ const currentExpressionPath = computed(() => {
 
 // 体（ポーズ・服装）テクスチャのロードと適用
 // URLから非表示Imageを読み込んで、透過境界を計算してElectronに通知する
-const updateCharacterBoundsFromUrl = (url: string) => {
+const updateCharacterBoundsFromUrl = (url: string, generation: number) => {
     if (!url) return;
     const img = new Image();
     img.onload = () => {
+        if (generation !== loadGeneration) return;
         const bounds = getNonTransparentBounds(img);
         
         // 512x683 のコンテナ内での表示サイズを計算 (object-fit: contain)
@@ -514,9 +662,122 @@ let expressionCloseTexture: Texture | null = null;
 let expressionTalkTexture: Texture | null = null;
 let bodyTextureDisplayScale = 1;
 
+const notifySlotRigBounds = () => {
+    if (!slotRigRenderer || !window.electronAPI?.updateCharacterBounds) return;
+    const bounds = slotRigRenderer.computeCharacterBounds();
+    if (bounds) {
+        window.electronAPI.updateCharacterBounds(bounds);
+    }
+};
+
+const deactivateSlotRig = () => {
+    loadedSlotRigManifest.value = null;
+    isSlotRigActive.value = false;
+    slotRigRenderer?.stop();
+};
+
+const loadSheetImage = (url: string): Promise<HTMLImageElement> => {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`シート画像の読み込みに失敗しました: ${url}`));
+        img.src = url;
+    });
+};
+
+// SlotAttachmentRig (slot_rig.json + character_sheet.png) をロードして 2D キャンバス描画を開始する
+const loadSlotRig = async (manifestUrl: string, sheetImageUrlHint: string, requestKey: string) => {
+    if (!manifestUrl) return;
+
+    loadGeneration++;
+    const myGeneration = ++slotRigLoadGeneration;
+    let didFallbackToLegacy = false;
+    activeLoadCount++;
+    latestLoadPending = true;
+    isAssetsLoading.value = true;
+    if (bodySprite) bodySprite.visible = false;
+    if (expressionSprite) expressionSprite.visible = false;
+
+    await nextTick();
+
+    try {
+        if (myGeneration !== slotRigLoadGeneration) return;
+        const response = await fetch(manifestUrl, { credentials: 'include' });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const manifest = await response.json() as SlotRigManifest;
+        if (myGeneration !== slotRigLoadGeneration) return;
+        if (!manifest || typeof manifest.regions !== 'object' || manifest.regions === null) {
+            throw new Error('slot_rig.json に regions 定義がありません');
+        }
+
+        const resolvedSheetRelative = resolveSlotRigSheetPath(
+            { manifestPath: manifestUrl, sheetImagePath: sheetImageUrlHint || undefined },
+            manifest,
+        );
+        const resolvedSheetUrl = resolveImageUrl(resolvedSheetRelative);
+        const sheetImage = await loadSheetImage(resolvedSheetUrl);
+
+        if (myGeneration !== slotRigLoadGeneration) return;
+
+        if (!slotRigRenderer && slotRigCanvas.value) {
+            slotRigRenderer = new SlotRigRenderer(slotRigCanvas.value);
+        }
+
+        if (slotRigRenderer) {
+            slotRigRenderer.setRig(manifest, sheetImage);
+            slotRigRenderer.setState({
+                emotion: currentEmotion.value,
+                actionId: effectiveSlotRigActionId.value,
+                isSpeaking: isSpeaking.value,
+            });
+            slotRigRenderer.renderFrame();
+            slotRigRenderer.start();
+        }
+
+        loadedSlotRigManifest.value = manifest;
+        isSlotRigActive.value = true;
+        slotRigFallbackFailedKey = '';
+        stopBlinkLoop();
+        stopTalkLoop();
+        if (bodySprite) bodySprite.visible = false;
+        if (expressionSprite) expressionSprite.visible = false;
+        notifySlotRigBounds();
+        if (myGeneration === slotRigLoadGeneration) isReady.value = true;
+    } catch (err) {
+        if (myGeneration !== slotRigLoadGeneration) return;
+        console.warn('[MascotViewer] Failed to load SlotRig, falling back to legacy assets:', err);
+        slotRigFallbackFailedKey = requestKey;
+        deactivateSlotRig();
+        lastBodyPath = currentBodyPath.value;
+        lastExpressionPath = currentExpressionPath.value;
+        didFallbackToLegacy = true;
+        await loadMascotAssets(lastBodyPath, lastExpressionPath);
+    } finally {
+        await nextTick();
+        activeLoadCount--;
+        const canRevealLatest = activeLoadCount === 0
+            || (!didFallbackToLegacy && myGeneration === slotRigLoadGeneration);
+        if (canRevealLatest) latestLoadPending = false;
+        if (canRevealLatest && !isTransitioning.value) {
+            isAssetsLoading.value = false;
+        }
+    }
+};
+
 // 体と表情のロード処理をアトミックかつ並列に行う関数
 const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
-    if (!pixiApp || !bodySprite || !expressionSprite) return;
+    if (!pixiApp || !bodySprite || !expressionSprite) {
+        if (!isSlotRigActive.value) {
+            isReady.value = true;
+            latestLoadPending = false;
+            if (!isTransitioning.value && activeLoadCount === 0) {
+                isAssetsLoading.value = false;
+            }
+        }
+        return;
+    }
 
     retryTransformCount = 0;
     if (retryTransformTimeoutId) {
@@ -529,6 +790,7 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
     const requestedUrls = new Set<string>();
 
     activeLoadCount++;
+    latestLoadPending = true;
     isAssetsLoading.value = true;
     bodySprite.visible = false;
     expressionSprite.visible = false;
@@ -539,8 +801,6 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
 
     try {
 
-    const promises: Promise<any>[] = [];
-
     // 体画像のロードプロミス
     let bodyPromise: Promise<Texture | null> = Promise.resolve(null);
     if (bodyPath) {
@@ -549,7 +809,6 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
             console.error('[MascotViewer] Failed to load body texture:', bodyPath, err);
             return null;
         });
-        promises.push(bodyPromise);
     }
 
     // 表情画像のロードプロミス
@@ -563,21 +822,20 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
             console.error('[MascotViewer] Failed to load normal expression:', expressionPath, err);
             return null;
         });
-        promises.push(normalPromise);
 
         const closePath = getSuffixPath(expressionPath, '_close');
         requestedUrls.add(closePath);
         closePromise = Assets.load(closePath).catch(() => null); // _close は存在しない場合もあるのでエラー無視
-        promises.push(closePromise);
 
         const talkPath = getSuffixPath(expressionPath, '_talk');
         requestedUrls.add(talkPath);
         talkPromise = Assets.load(talkPath).catch(() => null); // _talk も存在しない場合があるのでエラー無視
-        promises.push(talkPromise);
     }
 
     // すべてのアセットを並列ロード
-    await Promise.all(promises);
+    const [bodyTexture, normalTexture, closeTexture, talkTexture] = await Promise.all([
+        bodyPromise, normalPromise, closePromise, talkPromise,
+    ]);
 
     // 後続世代が開始済みなら、古いロード結果をスプライトへ適用しない。
     if (myGeneration !== loadGeneration) {
@@ -588,7 +846,6 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
     // すべてのロードが完了した段階で、同時にスプライトへ適用する
     // 体画像の適用
     if (bodyPath) {
-        const bodyTexture = await bodyPromise;
         if (bodySprite && bodyTexture) {
             bodySprite.texture = bodyTexture;
             
@@ -611,7 +868,7 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
             bodyTextureDisplayScale = bodySprite.width / bodyTexture.width;
 
             // クリック透過領域の更新
-            updateCharacterBoundsFromUrl(bodyPath);
+            updateCharacterBoundsFromUrl(bodyPath, myGeneration);
         } else if (bodySprite) {
             bodySprite.texture = Texture.EMPTY;
             bodyTextureDisplayScale = 1;
@@ -623,10 +880,6 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
 
     // 表情画像の適用
     if (expressionPath) {
-        const normalTexture = await normalPromise;
-        const closeTexture = await closePromise;
-        const talkTexture = await talkPromise;
-
         if (expressionSprite && normalTexture) {
             expressionNormalTexture = normalTexture;
             expressionCloseTexture = closeTexture;
@@ -658,10 +911,14 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
     } finally {
         await nextTick();
         activeLoadCount--;
+        if (myGeneration === loadGeneration && !isSlotRigActive.value) {
+            isReady.value = true;
+        }
         // 最新世代の描画が確定した時点、または最後の旧ロードが終了した時点で表示を復帰する。
         // 旧ロードは世代チェックで適用されないため、最新世代が先に完了した場合に待つ必要はない。
         const canRevealLatest = myGeneration === loadGeneration || activeLoadCount === 0;
-        if (canRevealLatest && !isTransitioning.value) {
+        if (canRevealLatest) latestLoadPending = false;
+        if (canRevealLatest && !isTransitioning.value && !isSlotRigActive.value) {
             if (bodySprite) bodySprite.visible = true;
             if (expressionSprite) expressionSprite.visible = true;
             isAssetsLoading.value = false;
@@ -669,9 +926,9 @@ const loadMascotAssets = async (bodyPath: string, expressionPath: string) => {
     }
 };
 
-// マスコットのアセットを一括プリロードする関数
-const preloadMascotAssets = async (mascot: any) => {
-    if (!pixiApp || !mascot || !mascot.assets) return;
+// マスコットのプリロード対象URL一覧を収集する（存在不定の _close / _talk と SlotRig 衣装の旧表情は除外）
+const collectPreloadAssetUrls = (mascot: any): string[] => {
+    if (!mascot || !mascot.assets) return [];
 
     const pathsToLoad: string[] = [];
 
@@ -681,13 +938,11 @@ const preloadMascotAssets = async (mascot: any) => {
             if (outfit.path && isImage(outfit.path)) {
                 pathsToLoad.push(resolveImageUrl(outfit.path));
             }
-            if (Array.isArray(outfit.expressions)) {
+            const hasOutfitRig = Boolean(outfit?.slotRig?.manifestPath && String(outfit.slotRig.manifestPath).trim());
+            if (!hasOutfitRig && Array.isArray(outfit.expressions)) {
                 for (const expr of outfit.expressions) {
                     if (expr.path && isImage(expr.path)) {
-                        const path = resolveImageUrl(expr.path);
-                        pathsToLoad.push(path);
-                        pathsToLoad.push(getSuffixPath(path, '_close'));
-                        pathsToLoad.push(getSuffixPath(path, '_talk'));
+                        pathsToLoad.push(resolveImageUrl(expr.path));
                     }
                 }
             }
@@ -698,10 +953,7 @@ const preloadMascotAssets = async (mascot: any) => {
     if (Array.isArray(mascot.assets.expressions)) {
         for (const expr of mascot.assets.expressions) {
             if (expr.path && isImage(expr.path)) {
-                const path = resolveImageUrl(expr.path);
-                pathsToLoad.push(path);
-                pathsToLoad.push(getSuffixPath(path, '_close'));
-                pathsToLoad.push(getSuffixPath(path, '_talk'));
+                pathsToLoad.push(resolveImageUrl(expr.path));
             }
         }
     }
@@ -715,8 +967,16 @@ const preloadMascotAssets = async (mascot: any) => {
         }
     }
 
-    // 重複を排除
-    const uniquePaths = Array.from(new Set(pathsToLoad.filter(p => !!p)));
+    return Array.from(new Set(pathsToLoad.filter(p => !!p)));
+};
+
+const preloadAssetSignature = computed(() => collectPreloadAssetUrls(activeMascot.value).join('\n'));
+
+// マスコットのアセットを一括プリロードする関数
+const preloadMascotAssets = async (mascot: any) => {
+    if (!pixiApp || !mascot || !mascot.assets) return;
+
+    const uniquePaths = collectPreloadAssetUrls(mascot);
     const myPreloadGeneration = ++preloadGeneration;
 
     if (uniquePaths.length > 0) {
@@ -776,18 +1036,15 @@ const startBlinkLoop = () => {
     if (!expressionCloseTexture) return;
 
     const nextBlinkDelay = 3000 + Math.random() * 4000; // 3〜7秒のランダム
-    blinkTimeoutId = setTimeout(async () => {
-        if (expressionCloseTexture) {
-            isBlinking.value = true;
+    blinkTimeoutId = setTimeout(() => {
+        isBlinking.value = true;
+        refreshExpressionTexture();
+
+        // 閉眼中のタイマーも停止できるよう同じ ID で管理する。
+        blinkTimeoutId = setTimeout(() => {
+            startBlinkLoop();
             refreshExpressionTexture();
-            
-            // 150ms 目を閉じる
-            await new Promise(resolve => setTimeout(resolve, 150));
-            
-            isBlinking.value = false;
-            refreshExpressionTexture();
-        }
-        startBlinkLoop();
+        }, 150);
     }, nextBlinkDelay);
 };
 
@@ -868,8 +1125,33 @@ const applyExpressionTransform = () => {
 // アセット単位の版数クエリを含む完全なURLで変更を監視する。
 let lastBodyPath = '';
 let lastExpressionPath = '';
+let lastSlotRigKey = '';
+let slotRigFallbackFailedKey = '';
+let canLoadViewerAssets = false;
+
+watch(activeSlotRigKey, async (nextRig) => {
+    if (!canLoadViewerAssets) return;
+    const nextKey = nextRig?.key || '';
+    if (nextKey === lastSlotRigKey) return;
+    lastSlotRigKey = nextKey;
+    slotRigFallbackFailedKey = '';
+    if (nextRig) {
+        await loadSlotRig(nextRig.manifestUrl, nextRig.sheetImageUrlHint, nextRig.key);
+    } else {
+        slotRigLoadGeneration++;
+        deactivateSlotRig();
+        lastBodyPath = currentBodyPath.value;
+        lastExpressionPath = currentExpressionPath.value;
+        await loadMascotAssets(lastBodyPath, lastExpressionPath);
+    }
+}, { flush: 'sync' });
 
 watch([currentBodyPath, currentExpressionPath], async ([newBodyPath, newExpressionPath]) => {
+    if (!canLoadViewerAssets) return;
+    const activeKey = activeSlotRigKey.value?.key || '';
+    if (activeKey && slotRigFallbackFailedKey !== activeKey) {
+        return;
+    }
     if (newBodyPath !== lastBodyPath || newExpressionPath !== lastExpressionPath) {
         lastBodyPath = newBodyPath;
         lastExpressionPath = newExpressionPath;
@@ -877,10 +1159,24 @@ watch([currentBodyPath, currentExpressionPath], async ([newBodyPath, newExpressi
     }
 }, { flush: 'sync' });
 
-// activeMascot の変更を監視してプリロードを実行
-watch(activeMascot, (newMascot) => {
-    preloadMascotAssets(newMascot);
-}, { deep: true });
+// SlotRig の感情・アクション・発話状態を再ロードなしで即時反映する
+watch([currentEmotion, effectiveSlotRigActionId, isSpeaking], ([emotion, actionId, speaking], [, prevActionId]) => {
+    if (!isSlotRigActive.value || !slotRigRenderer) return;
+    slotRigRenderer.setState({
+        emotion,
+        actionId,
+        isSpeaking: speaking,
+    });
+    if (actionId !== prevActionId) {
+        notifySlotRigBounds();
+    }
+});
+
+// プリロード対象アセットURL集合が変化したときのみプリロードを実行する
+watch(preloadAssetSignature, (nextSignature, prevSignature) => {
+    if (nextSignature === prevSignature || !activeMascot.value) return;
+    preloadMascotAssets(activeMascot.value);
+});
 
 // isSpeaking（音声再生状態）を監視して口パクの開始・停止
 watch(isSpeaking, (speaking) => {
@@ -1096,8 +1392,10 @@ const onWheel = (e: WheelEvent) => {
 // 感情変化のリアクティブ監視による演出アニメーション
 watch(() => mascotStore.currentEmotion, () => {
     emotionClass.value = 'emotion-pop';
-    setTimeout(() => {
+    if (emotionTimeoutId !== null) clearTimeout(emotionTimeoutId);
+    emotionTimeoutId = setTimeout(() => {
         emotionClass.value = '';
+        emotionTimeoutId = null;
     }, 600);
 });
 
@@ -1132,9 +1430,9 @@ const handleWindowMouseMove = (e: MouseEvent) => {
     const target = e.target as HTMLElement;
     if (!target) return;
     
-    // キャラクターのコンテナまたはその内部 of要素であるか判定
-    const isOnInteractiveElement = 
-        target.closest('.mascot-character') !== null;
+    const isOnInteractiveElement =
+        target.closest('.mascot-character') !== null ||
+        target.closest('.mascot-quick-control-bar') !== null;
     
     window.electronAPI.setIgnoreMouseEvents(!isOnInteractiveElement);
 };
@@ -1148,8 +1446,8 @@ onMounted(async () => {
     // PixiJS Application の初期化
     if (pixiCanvas.value) {
         try {
-            pixiApp = new Application();
-            await pixiApp.init({
+            const app = new Application();
+            await app.init({
                 canvas: pixiCanvas.value,
                 width: 512,
                 height: 683,
@@ -1157,6 +1455,11 @@ onMounted(async () => {
                 resolution: window.devicePixelRatio || 1,
                 autoDensity: true
             });
+            if (isUnmounted) {
+                app.destroy({ removeView: true });
+                return;
+            }
+            pixiApp = app;
             console.log('[MascotViewer] PixiJS Application initialized successfully.');
 
             // マスコットの描画構造を構築
@@ -1178,9 +1481,11 @@ onMounted(async () => {
     }
 
     // ストアの設定データを初期ロード
+    if (isUnmounted) return;
     if (!configStore.isLoaded) {
         await configStore.loadConfig();
     }
+    if (isUnmounted) return;
 
     // マウス透過制御用のイベント登録
     window.addEventListener('mousemove', handleWindowMouseMove);
@@ -1290,18 +1595,47 @@ onMounted(async () => {
         });
     }
 
-    // PixiJS のスプライト作成完了後、初期画像パスの読み込みを明示的に実行する
-    await loadMascotAssets(currentBodyPath.value, currentExpressionPath.value);
-
-    // 初期ロード完了
-    isReady.value = true;
+    // 設定とイベント登録が揃った時点の選択から読み込みを始める。
+    if (isUnmounted) return;
+    canLoadViewerAssets = true;
+    const initialRig = activeSlotRigKey.value;
+    if (initialRig) {
+        lastSlotRigKey = initialRig.key;
+        await loadSlotRig(initialRig.manifestUrl, initialRig.sheetImageUrlHint, initialRig.key);
+    } else {
+        lastBodyPath = currentBodyPath.value;
+        lastExpressionPath = currentExpressionPath.value;
+        if (lastBodyPath || lastExpressionPath) {
+            await loadMascotAssets(lastBodyPath, lastExpressionPath);
+        } else {
+            isReady.value = true;
+        }
+    }
 });
 
 
 
 onUnmounted(() => {
+    isUnmounted = true;
+    if (emotionTimeoutId !== null) {
+        clearTimeout(emotionTimeoutId);
+        emotionTimeoutId = null;
+    }
     loadGeneration++;
+    slotRigLoadGeneration++;
     preloadGeneration++;
+    stopBlinkLoop();
+    stopTalkLoop();
+    if (transitionTimeoutId) {
+        clearTimeout(transitionTimeoutId);
+        transitionTimeoutId = null;
+    }
+    if (retryTransformTimeoutId) {
+        clearTimeout(retryTransformTimeoutId);
+        retryTransformTimeoutId = null;
+    }
+    slotRigRenderer?.dispose();
+    slotRigRenderer = null;
     if (bodySprite) bodySprite.texture = Texture.EMPTY;
     if (expressionSprite) expressionSprite.texture = Texture.EMPTY;
     expressionNormalTexture = null;
@@ -1360,12 +1694,14 @@ onUnmounted(() => {
                 </div>
             </transition>
 
-            <div class="mascot-visual" :class="emotionClass">
+            <div class="mascot-visual" :class="[emotionClass, { 'is-slot-rig': isSlotRigActive }]">
                 <!-- PixiJS 描画キャンバス -->
-                <canvas ref="pixiCanvas" class="pixi-canvas"></canvas>
+                <canvas ref="pixiCanvas" v-show="!isSlotRigActive" class="pixi-canvas"></canvas>
+                <!-- SlotAttachmentRig 2D 描画キャンバス -->
+                <canvas ref="slotRigCanvas" v-show="isSlotRigActive" class="slot-rig-canvas"></canvas>
 
-                <!-- キャラクター本体表示 (画像以外はフォールバックテキストで表示、画像はPixiJSで描画) -->
-                <template v-if="!isAssetsLoading">
+                <!-- キャラクター本体表示 (画像以外はフォールバックテキストで表示、画像はPixiJS/SlotRigで描画) -->
+                <template v-if="!isAssetsLoading && !isSlotRigActive">
                     <!-- ポーズ優先 -->
                     <template v-if="activePose">
                         <span v-if="!isImage(activePose.path)" class="preview-base-avatar">{{ activePose.path }}</span>
@@ -1387,6 +1723,17 @@ onUnmounted(() => {
                 </template>
             </div>
         </div>
+        <MascotQuickControlBar
+            v-if="windowMode !== 'compact' && isReady && activeMascot"
+            :outfits="availableOutfits"
+            :active-outfit-id="activeOutfit?.id || activeMascot.currentOutfitId || ''"
+            :actions="availableActions"
+            :active-action-id="isSlotRigActive ? effectiveSlotRigActionId : (activePose?.id || '')"
+            :is-slot-rig-active="isSlotRigActive"
+            :disabled="isAssetsLoading || isTransitioning || isQuickSelectionSaving"
+            @select-outfit="handleSelectOutfit"
+            @select-action="handleSelectAction"
+        />
     </div>
 </template>
 
@@ -1464,6 +1811,7 @@ onUnmounted(() => {
 }
 
 .mascot-wrapper {
+    container-type: size;
     width: 100%;
     height: 100%;
     min-width: 0;
@@ -1521,7 +1869,6 @@ onUnmounted(() => {
 .mascot-wrapper.is-integrated {
     width: 100% !important;
     height: 100% !important;
-    container-type: size;
 }
 
 /* スマホ縦画面では、固定キャンバスを上部セクション内へ収める */
@@ -1670,7 +2017,8 @@ onUnmounted(() => {
     z-index: 4;
 }
 
-.pixi-canvas {
+.pixi-canvas,
+.slot-rig-canvas {
     position: absolute;
     top: 0;
     left: 0;
@@ -1679,6 +2027,10 @@ onUnmounted(() => {
     pointer-events: none;
     z-index: 10;
     background-color: transparent !important;
+}
+
+.mascot-visual.is-slot-rig {
+    animation: none;
 }
 
 .mascot-loading-overlay {

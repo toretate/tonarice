@@ -1,8 +1,9 @@
-import { defineEventHandler, getHeader, createError, toWebRequest } from 'h3';
+import { defineEventHandler, getHeader, createError } from 'h3';
 import { readUsersConfig } from '../utils/auth-users';
 import { requireBetterAuthSession } from '../utils/better-auth-runtime';
 import { isAuthBypassAllowed } from '../utils/auth-bypass';
 import { findCoWorkDesktopOwner } from '../cowork/pairing';
+import { createRequestHeaders } from '../utils/request-headers';
 
 export { readUsersConfig, writeUsersConfig } from '../utils/auth-users';
 export type { Identity, User } from '../utils/auth-users';
@@ -48,7 +49,7 @@ export default defineEventHandler(async (event) => {
         return;
     }
 
-    const headers = toWebRequest(event).headers;
+    const headers = createRequestHeaders(event);
     const method = event.method || 'GET';
     if (headers.has('cookie') && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
         const expectedOrigin = process.env.BETTER_AUTH_URL && new URL(process.env.BETTER_AUTH_URL).origin;

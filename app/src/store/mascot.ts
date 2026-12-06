@@ -5,6 +5,8 @@ export const useMascotStore = defineStore('mascot', () => {
     // ---- State ----
     // 現在の表情（sillyTavern28感情互換）
     const currentEmotion = ref('neutral');
+    // 現在のアクション（ポーズ／モーションID）
+    const currentAction = ref('idle');
     // 音声発声中フラグ
     const isSpeaking = ref(false);
     // アプリケーションローディング（応答生成中など）フラグ
@@ -17,6 +19,10 @@ export const useMascotStore = defineStore('mascot', () => {
     // ---- Actions ----
     const setEmotion = (emotion: string) => {
         currentEmotion.value = emotion;
+    };
+
+    const setAction = (action: string) => {
+        currentAction.value = action || 'idle';
     };
 
     const setSpeaking = (speaking: boolean) => {
@@ -37,11 +43,13 @@ export const useMascotStore = defineStore('mascot', () => {
 
     return {
         currentEmotion,
+        currentAction,
         isSpeaking,
         isLoading,
         isRadioMode,
         isSecretMode,
         setEmotion,
+        setAction,
         setSpeaking,
         setLoading,
         setRadioMode,

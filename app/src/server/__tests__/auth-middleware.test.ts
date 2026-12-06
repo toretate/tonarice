@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { createEvent as createH3Event, readBody } from 'h3';
 import authMiddleware from '../middleware/auth';
 import { findCoWorkDesktopOwner } from '../cowork/pairing';
+import * as betterAuthRuntime from '../utils/better-auth-runtime';
 
 vi.mock('../cowork/pairing', () => ({ findCoWorkDesktopOwner: vi.fn() }));
 vi.mock('node:fs', async (original) => {
@@ -43,6 +46,7 @@ const createEvent = (path = '/api/tts') => ({
 
 describe('認証ミドルウェア', () => {
     const originalAllowAuthBypass = process.env.ALLOW_AUTH_BYPASS;
+    const originalBetterAuthUrl = process.env.BETTER_AUTH_URL;
 
     beforeEach(() => {
         vi.clearAllMocks();
@@ -52,10 +56,16 @@ describe('認証ミドルウェア', () => {
     });
 
     afterEach(() => {
+        vi.restoreAllMocks();
         if (originalAllowAuthBypass === undefined) {
             delete process.env.ALLOW_AUTH_BYPASS;
         } else {
             process.env.ALLOW_AUTH_BYPASS = originalAllowAuthBypass;
+        }
+        if (originalBetterAuthUrl === undefined) {
+            delete process.env.BETTER_AUTH_URL;
+        } else {
+            process.env.BETTER_AUTH_URL = originalBetterAuthUrl;
         }
     });
 
@@ -114,4 +124,61 @@ describe('認証ミドルウェア', () => {
             await expect(authMiddleware(createEvent(path))).resolves.toBeUndefined();
         }
     );
+
+    const createStreamingPostEvent = (url: string, headers: Record<string, string>, body: string) => {
+        const reqStream = Object.assign(new PassThrough(), {
+            method: 'POST',
+            url,
+            headers: {
+                ...headers,
+                'content-length': String(Buffer.byteLength(body))
+            },
+            socket: { remoteAddress: '127.0.0.1' }
+        });
+        const resStub = { end: vi.fn(), setHeader: vi.fn(), getHeader: vi.fn() } as any;
+        const h3Event = createH3Event(reqStream as any, resStub);
+        reqStream.end(body);
+        return h3Event;
+    };
+
+    it('認証ミドルウェア_POSTリクエストの認証確認時にリクエストボディストリームを消費せずreadBodyでJSONを読み取れること', async () => {
+        process.env.BETTER_AUTH_URL = 'http://localhost:3000';
+        const sessionSpy = vi.spyOn(betterAuthRuntime, 'requireBetterAuthSession').mockResolvedValue({
+            user: { id: 'usr_test', role: 'user', identities: [{ email: 'user@example.test', provider: 'google', providerUserId: 'sub' }] },
+            session: { id: 'sess_1' } as any
+        } as any);
+
+        const payload = { id: 'mascot_1', currentOutfitId: 'outfit_2' };
+        const h3Event = createStreamingPostEvent('/api/mascots/mascot_1', {
+            cookie: 'better-auth.session_token=test-token',
+            origin: 'http://localhost:3000',
+            'content-type': 'application/json'
+        }, JSON.stringify(payload));
+
+        await expect(authMiddleware(h3Event)).resolves.toBeUndefined();
+
+        expect(mockToWebRequest).not.toHaveBeenCalled();
+        expect(sessionSpy).toHaveBeenCalledTimes(1);
+        const passedHeaders = sessionSpy.mock.calls[0][0];
+        expect(passedHeaders.get('cookie')).toBe('better-auth.session_token=test-token');
+        expect(h3Event.context.user).toEqual({
+            id: 'usr_test',
+            email: 'user@example.test',
+            role: 'user'
+        });
+        await expect(readBody(h3Event)).resolves.toEqual(payload);
+    });
+
+    it('認証ミドルウェア_Cookie付きPOSTでOrigin不一致の場合は403を返すこと', async () => {
+        process.env.BETTER_AUTH_URL = 'http://localhost:3000';
+        const sessionSpy = vi.spyOn(betterAuthRuntime, 'requireBetterAuthSession');
+        const h3Event = createStreamingPostEvent('/api/mascots', {
+            cookie: 'better-auth.session_token=test-token',
+            origin: 'http://evil.example.test',
+            'content-type': 'application/json'
+        }, '{}');
+
+        await expect(authMiddleware(h3Event)).rejects.toMatchObject({ statusCode: 403 });
+        expect(sessionSpy).not.toHaveBeenCalled();
+    });
 });
