@@ -21,8 +21,9 @@ Thumbs.db
 config.json
 app/mascots/
 
-# Local plan docs
+# Local plan docs & worktrees
 docs/plans/
+.worktrees/
 chat_history.json
 
 # Local Environment
@@ -50,3 +51,7 @@ scratch/
 
 # Base Prompt
 prompts/radio/ex_*.md
+
+# users.json template
+!storage/users.json.template
+!storage/users.json.bypass

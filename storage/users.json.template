@@ -1,0 +1,16 @@
+{
+    "users": [
+        {
+            "id": "usr_f770775fb8b2a0a2",
+            "role": "user",
+            "createdAt": "2026-11-28T04:39:56.858Z",
+            "identities": [
+                {
+                    "provider": "google",
+                    "providerUserId": "",
+                    "email": "test-user@gmail.com"
+                }
+            ]
+        }
+    ]
+}
