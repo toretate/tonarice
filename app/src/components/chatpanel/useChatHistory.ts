@@ -53,6 +53,7 @@ export function useChatHistory(scrollToBottom: () => void) {
     const messages = ref<Message[]>([]);
     const showHistoryList = ref(false);
     const isHistoryLoaded = ref(false);
+    const hasAuthenticatedHistory = ref(false);
     const historyError = ref('');
     const isHistoryLoading = ref(false);
     const loadedMemoryMascots = new Set<string>();
@@ -172,7 +173,13 @@ export function useChatHistory(scrollToBottom: () => void) {
     async function loadMemoryHistory(mascotId: string, request: number) {
         const query = new URLSearchParams({ mascotId });
         const response = await fetch(`/api/mastra-history?${query}`, { credentials: 'include', cache: 'no-store' });
-        if (!response.ok) throw new Error('履歴の読み込みに失敗しました。');
+        if (!response.ok) {
+            if (response.status === 401 && request === historyRequest) {
+                selectionScope = undefined;
+                hasAuthenticatedHistory.value = false;
+            }
+            throw new Error('履歴の読み込みに失敗しました。');
+        }
         const data = await response.json() as { selectionScope?: string; sessions?: ChatSession[] };
         if (request !== historyRequest || (activeMascot.value?.id || 'default') !== mascotId) return;
         // 認証済みAPIが返す識別子で固定し、設定画面の認証状態に依存しない。
@@ -182,6 +189,7 @@ export function useChatHistory(scrollToBottom: () => void) {
             loadedMemoryMascots.clear();
         }
         selectionScope = nextScope;
+        hasAuthenticatedHistory.value = Boolean(nextScope);
         loadedMemoryMascots.add(mascotId);
         const existing = allHistories.value[mascotId];
         allHistories.value[mascotId] = {
@@ -378,6 +386,7 @@ export function useChatHistory(scrollToBottom: () => void) {
         messages,
         showHistoryList,
         isHistoryLoaded,
+        hasAuthenticatedHistory,
         historyError,
         isHistoryLoading,
         loadHistory,

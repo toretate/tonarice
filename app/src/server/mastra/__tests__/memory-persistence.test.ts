@@ -9,6 +9,7 @@ import { Memory } from '@mastra/memory';
 import { LibSQLStore } from '@mastra/libsql';
 import { createMemoryIdentity, createMemoryStore } from '../memory-store';
 import { appendMemoryTurn, deleteMemoryMessage, deleteMemoryThread, listMemoryMessages, listMemorySessions, lockMemoryThread, memoryMessageId, memoryMessageText } from '../memory-history';
+import { buildMastraChatMessages } from '../chat-input';
 
 describe('Mastra Memory の永続化検証', () => {
     it('appendMemoryTurn_DBを開き直しても履歴を表示でき削除が保存先に反映されること', async () => {
@@ -125,6 +126,65 @@ describe('Mastra Memory の永続化検証', () => {
             else await firstStore.close();
             // WindowsではネイティブDBのファイル解放が遅れるため、削除失敗時は一時領域へ残す。
             try { rmSync(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* OSの一時領域に任せる */ }
+        }
+    });
+
+    it('listMemorySessions_保存済みのAI応答から思考ブロックを除去しユーザー発言は保持すること', async () => {
+        const storage = new LibSQLStore({ id: 'thought-sanitize-history', url: ':memory:' });
+        const memory = new Memory({ storage });
+        const scope = { userId: 'owner', mascotId: 'mascot', sessionId: 'thought-session', isSecret: false };
+        try {
+            await appendMemoryTurn(memory, scope, {
+                userId: 1000, assistantId: 1001,
+                message: '質問の中に <|channel>thought を含める',
+                reply: '<|channel>thought\n内部の思考です\n<channel|>きれいな返答です！'
+            });
+            await appendMemoryTurn(memory, scope, {
+                userId: 1002, assistantId: 1003,
+                message: '2つ目の質問',
+                reply: '<|channel>thought\n思考だけで切れた応答'
+            });
+            const stored = await listMemoryMessages(memory, scope);
+            expect(stored.map(memoryMessageText)).toEqual([
+                '質問の中に <|channel>thought を含める',
+                'きれいな返答です！',
+                '2つ目の質問',
+                ''
+            ]);
+            const sessions = await listMemorySessions(memory, 'owner', 'mascot');
+            expect(sessions[0]?.messages.map(item => ({ id: item.id, text: item.text }))).toEqual([
+                { id: 1000, text: '質問の中に <|channel>thought を含める' },
+                { id: 1001, text: 'きれいな返答です！' },
+                { id: 1002, text: '2つ目の質問' },
+                { id: 1003, text: '（応答を生成できませんでした）' }
+            ]);
+
+            // サニタイズ済みで保存された応答の閉じタグ例は再読込・再送でも削られないこと。
+            const sanitizedScope = { userId: 'owner', mascotId: 'mascot', sessionId: 'sanitized-preserve', isSecret: false };
+            await appendMemoryTurn(memory, sanitizedScope, {
+                userId: 2000,
+                assistantId: 2001,
+                message: '例を教えて',
+                reply: 'この説明</think>は残るべき',
+                sanitized: true
+            });
+            const sanitizedStored = await listMemoryMessages(memory, sanitizedScope);
+            expect(sanitizedStored.map(memoryMessageText)).toEqual([
+                '例を教えて',
+                'この説明</think>は残るべき'
+            ]);
+            const allSessions = await listMemorySessions(memory, 'owner', 'mascot');
+            const preserved = allSessions.find(session => session.id === 'sanitized-preserve');
+            expect(preserved?.messages.map(item => item.text)).toEqual([
+                '例を教えて',
+                'この説明</think>は残るべき'
+            ]);
+            const rebuilt = buildMastraChatMessages('続けて', [{ sender: 'mascot', text: 'この説明</think>は残るべき', sanitized: true }]);
+            expect(rebuilt).toEqual(expect.arrayContaining([
+                expect.objectContaining({ role: 'assistant', content: 'この説明</think>は残るべき' })
+            ]));
+        } finally {
+            await storage.close();
         }
     });
 });
