@@ -130,6 +130,8 @@ export interface SlotRigActionEntry {
     mouthSet?: string;
     motion?: SlotRigMotion;
     faceTransform?: SlotRigFaceTransform;
+    groundAlign?: 'ground' | 'head';
+    groundOffsetY?: number;
     /** 非正面アクション向けの顔領域矩形上書き */
     faceRect?: SlotRigFaceRect;
     /** 衣装基本表情との継承ポリシー */
