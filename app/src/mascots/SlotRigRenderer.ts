@@ -43,6 +43,13 @@ export class SlotRigRenderer {
 
     private manifest: SlotRigManifest | null = null;
     private sheetImage: CanvasImageSource | null = null;
+    private sheetImages: Map<string, CanvasImageSource> = new Map();
+    private onSheetNeeded: ((sheetId: string) => void) | null = null;
+    private requestedSheetIds: Set<string> = new Set();
+    private onSequenceComplete: ((actionId: string) => void) | null = null;
+    private actionStartTimeMs: number | null = null;
+    private completedOneshotActionId: string | null = null;
+    private lastHeadTopY: number | null = null;
     private rafId = 0;
     private startTimeMs: number | null = null;
     private nextBlinkAtMs: number | null = null;
@@ -69,10 +76,23 @@ export class SlotRigRenderer {
         this.syncCanvasResolution();
     }
 
-    /** マニフェストとキャラクターシート画像を差し替える。 */
-    setRig(manifest: SlotRigManifest, sheetImage: CanvasImageSource): void {
+    /** マニフェストとキャラクターシート画像（単一または複数シート Map）を差し替える。 */
+    setRig(
+        manifest: SlotRigManifest,
+        sheetImageOrMap: CanvasImageSource | Map<string, CanvasImageSource>,
+    ): void {
         this.manifest = manifest;
-        this.sheetImage = sheetImage;
+        this.sheetImages.clear();
+        this.requestedSheetIds.clear();
+        if (sheetImageOrMap instanceof Map) {
+            for (const [sid, img] of sheetImageOrMap.entries()) {
+                this.sheetImages.set(sid, img);
+            }
+            this.sheetImage = this.sheetImages.get('main') ?? sheetImageOrMap.values().next().value ?? null;
+        } else {
+            this.sheetImage = sheetImageOrMap;
+            this.sheetImages.set('main', sheetImageOrMap);
+        }
         const lw = Math.max(1, Number(manifest.canvas?.width || 1024));
         const lh = Math.max(1, Number(manifest.canvas?.height || 1280));
         if (this.offscreenCanvas.width !== lw || this.offscreenCanvas.height !== lh) {
@@ -80,6 +100,41 @@ export class SlotRigRenderer {
             this.offscreenCanvas.height = lh;
         }
         this.hasComposedOffscreen = false;
+        this.actionStartTimeMs = null;
+        this.completedOneshotActionId = null;
+        this.lastHeadTopY = null;
+    }
+
+    /** 遅延ロードされた追加シート画像を登録する。 */
+    setSheetImage(sheetId: string, image: CanvasImageSource): void {
+        if (!sheetId) return;
+        this.sheetImages.set(sheetId, image);
+        if (sheetId === 'main') {
+            this.sheetImage = image;
+        }
+        if (this.manifest && this.sheetImage) {
+            this.renderFrame();
+        }
+    }
+
+    /** 指定シート画像がロード済みか返す。 */
+    hasSheetImage(sheetId: string): boolean {
+        return this.sheetImages.has(sheetId);
+    }
+
+    /** 未ロードシートが必要になったときの遅延ロード通知コールバックを設定する。 */
+    setOnSheetNeeded(callback: ((sheetId: string) => void) | null): void {
+        this.onSheetNeeded = callback;
+    }
+
+    /** ワンショットシーケンス再生完了時の通知コールバックを設定する。 */
+    setOnSequenceComplete(callback: ((actionId: string) => void) | null): void {
+        this.onSequenceComplete = callback;
+    }
+
+    /** 現在描画中フレームの頭頂 Y 座標（論理キャンバス基準）を返す。 */
+    getCurrentHeadTopY(): number | null {
+        return this.lastHeadTopY;
     }
 
     /** 描画状態（感情・アクション・発話・呼吸有無）を更新する。 */
@@ -88,7 +143,12 @@ export class SlotRigRenderer {
             this.state.emotion = partial.emotion;
         }
         if (partial.actionId !== undefined) {
-            this.state.actionId = partial.actionId || 'idle';
+            const nextActionId = partial.actionId || 'idle';
+            if (nextActionId !== this.state.actionId) {
+                this.actionStartTimeMs = null;
+                this.completedOneshotActionId = null;
+            }
+            this.state.actionId = nextActionId;
         }
         if (partial.isSpeaking !== undefined) {
             this.state.isSpeaking = partial.isSpeaking;
@@ -136,7 +196,12 @@ export class SlotRigRenderer {
         this.stop();
         this.manifest = null;
         this.sheetImage = null;
+        this.sheetImages.clear();
+        this.requestedSheetIds.clear();
+        this.onSheetNeeded = null;
+        this.onSequenceComplete = null;
         this.hasComposedOffscreen = false;
+        this.lastHeadTopY = null;
         if (this.ctx) {
             this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
         }
@@ -173,36 +238,86 @@ export class SlotRigRenderer {
         const { actionId, action } = resolveSlotRigAction(this.manifest, this.state.actionId);
         const { emotion } = resolveSlotRigEmotion(this.manifest, action, this.state.emotion);
 
-        octx.clearRect(0, 0, lw, lh);
-        this.drawRegionToOffscreen(octx, action.baseRegion || 'base');
-
-        const face = normalizeSlotRigFaceRect(action.faceRect ?? this.manifest.faceRect);
-        const { x = 0, y = 0, scale: faceScale = 1, rotation: faceRotation = 0 } = action.faceTransform || {};
-        const offsetX = Number.isFinite(x) ? x : 0;
-        const offsetY = Number.isFinite(y) ? y : 0;
-        const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
-        const rotationDeg = face && Number.isFinite(faceRotation) ? faceRotation : 0;
-        const centerX = face ? face.x + face.width / 2 : 0;
-        const centerY = face ? face.y + face.height / 2 : 0;
-
-        if (offsetX || offsetY || factor !== 1 || rotationDeg !== 0) {
-            const rad = (rotationDeg * Math.PI) / 180;
-            const cos = rotationDeg === 0 ? 1 : Math.cos(rad);
-            const sin = rotationDeg === 0 ? 0 : Math.sin(rad);
-            const a = factor * cos;
-            const b = factor * sin;
-            const c = rotationDeg === 0 ? 0 : -factor * sin;
-            const d = factor * cos;
-            const e = offsetX + centerX - (a * centerX + c * centerY);
-            const f = offsetY + centerY - (b * centerX + d * centerY);
-            octx.save();
-            octx.transform(a, b, c, d, e, f);
-            this.drawFace(octx, emotion, eyeClosed, mouthKey);
-            octx.restore();
-        } else {
-            this.drawFace(octx, emotion, eyeClosed, mouthKey);
+        if (this.actionStartTimeMs === null) {
+            this.actionStartTimeMs = now;
         }
-        this.hasComposedOffscreen = true;
+        const actionSec = Math.max(0, (now - this.actionStartTimeMs) / 1000);
+
+        // 動的シーケンスアクション（kind === 'sequence'）の描画分岐
+        const seq = action.kind === 'sequence' ? action.sequence : undefined;
+        if (seq && Array.isArray(seq.frames) && seq.frames.length > 0) {
+            const seqSheetId = seq.sheetId || actionId;
+            const seqSheet = this.sheetImages.get(seqSheetId);
+            if (!seqSheet) {
+                this.notifySheetNeededOnce(seqSheetId);
+                // 遅延ロード中は直前のオフスクリーン合成（または待機ポーズ）を維持しチラつきを防ぐ
+                if (!this.hasComposedOffscreen) {
+                    this.composeStaticFrame(octx, lw, lh, 'base', emotion, eyeClosed, mouthKey);
+                    this.hasComposedOffscreen = true;
+                }
+            } else {
+                const total = seq.frames.length;
+                const fps = Math.max(1, Number(seq.fps) || 10);
+                const rawIdx = Math.floor(actionSec * fps);
+                let frameIdx = 0;
+                if (seq.loop === 'oneshot') {
+                    frameIdx = Math.min(total - 1, rawIdx);
+                    if (rawIdx >= total && this.completedOneshotActionId !== actionId) {
+                        this.completedOneshotActionId = actionId;
+                        this.onSequenceComplete?.(actionId);
+                    }
+                } else if (seq.loop === 'pingpong' && total > 1) {
+                    const span = (total - 1) * 2;
+                    const pos = rawIdx % span;
+                    frameIdx = pos < total ? pos : span - pos;
+                } else {
+                    frameIdx = rawIdx % total;
+                }
+
+                const frame = seq.frames[frameIdx];
+                if (frame?.sheet && frame?.canvasPos) {
+                    octx.clearRect(0, 0, lw, lh);
+                    octx.drawImage(
+                        seqSheet,
+                        frame.sheet.x,
+                        frame.sheet.y,
+                        frame.sheet.w,
+                        frame.sheet.h,
+                        frame.canvasPos.x,
+                        frame.canvasPos.y,
+                        frame.canvasPos.w,
+                        frame.canvasPos.h,
+                    );
+                    this.lastHeadTopY = typeof frame.headTopY === 'number' ? frame.headTopY : frame.canvasPos.y;
+                    this.hasComposedOffscreen = true;
+                }
+            }
+        } else {
+            const baseRegionName = action.baseRegion || 'base';
+            const baseSheetId = this.manifest.regions?.[baseRegionName]?.sheetId || 'main';
+            if (!this.sheetImages.has(baseSheetId)) {
+                this.notifySheetNeededOnce(baseSheetId);
+                if (!this.hasComposedOffscreen) {
+                    this.composeStaticFrame(octx, lw, lh, 'base', emotion, eyeClosed, mouthKey);
+                    this.hasComposedOffscreen = true;
+                }
+            } else {
+                this.composeStaticFrame(
+                    octx,
+                    lw,
+                    lh,
+                    baseRegionName,
+                    emotion,
+                    eyeClosed,
+                    mouthKey,
+                    action.faceRect,
+                    action.faceTransform,
+                );
+                const basePos = this.manifest.regions?.[baseRegionName]?.canvasPos;
+                this.lastHeadTopY = basePos ? basePos.y : null;
+                this.hasComposedOffscreen = true;
+            }
+        }
 
         const cw = this.canvas.width || this.logicalWidth;
         const ch = this.canvas.height || this.logicalHeight;
@@ -336,6 +451,55 @@ export class SlotRigRenderer {
         return frames[idx] || 'mouth_open';
     }
 
+    private notifySheetNeededOnce(sheetId: string): void {
+        if (!sheetId || this.requestedSheetIds.has(sheetId)) return;
+        this.requestedSheetIds.add(sheetId);
+        this.onSheetNeeded?.(sheetId);
+    }
+
+    private composeStaticFrame(
+        octx: CanvasRenderingContext2D,
+        lw: number,
+        lh: number,
+        baseRegionName: string,
+        emotion: SlotRigEmotionEntry,
+        eyeClosed: boolean,
+        mouthKey: string,
+        actionFaceRect?: SlotRigManifest['faceRect'],
+        faceTransform?: { x?: number; y?: number; scale?: number; rotation?: number },
+    ): void {
+        if (!this.manifest) return;
+        octx.clearRect(0, 0, lw, lh);
+        this.drawRegionToOffscreen(octx, baseRegionName);
+
+        const face = normalizeSlotRigFaceRect(actionFaceRect ?? this.manifest.faceRect);
+        const { x = 0, y = 0, scale: faceScale = 1, rotation: faceRotation = 0 } = faceTransform || {};
+        const offsetX = Number.isFinite(x) ? x : 0;
+        const offsetY = Number.isFinite(y) ? y : 0;
+        const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
+        const rotationDeg = face && Number.isFinite(faceRotation) ? faceRotation : 0;
+        const centerX = face ? face.x + face.width / 2 : 0;
+        const centerY = face ? face.y + face.height / 2 : 0;
+
+        if (offsetX || offsetY || factor !== 1 || rotationDeg !== 0) {
+            const rad = (rotationDeg * Math.PI) / 180;
+            const cos = rotationDeg === 0 ? 1 : Math.cos(rad);
+            const sin = rotationDeg === 0 ? 0 : Math.sin(rad);
+            const a = factor * cos;
+            const b = factor * sin;
+            const c = rotationDeg === 0 ? 0 : -factor * sin;
+            const d = factor * cos;
+            const e = offsetX + centerX - (a * centerX + c * centerY);
+            const f = offsetY + centerY - (b * centerX + d * centerY);
+            octx.save();
+            octx.transform(a, b, c, d, e, f);
+            this.drawFace(octx, emotion, eyeClosed, mouthKey);
+            octx.restore();
+        } else {
+            this.drawFace(octx, emotion, eyeClosed, mouthKey);
+        }
+    }
+
     private drawFace(
         octx: CanvasRenderingContext2D,
         emotion: SlotRigEmotionEntry,
@@ -350,11 +514,17 @@ export class SlotRigRenderer {
     }
 
     private drawRegionToOffscreen(octx: CanvasRenderingContext2D, regionName?: string): void {
-        if (!regionName || !this.manifest || !this.sheetImage) return;
+        if (!regionName || !this.manifest) return;
         const reg = this.manifest.regions?.[regionName];
         if (!reg?.sheet || !reg?.canvasPos) return;
         const { sheet: s, canvasPos: c } = reg;
         if (s.w <= 0 || s.h <= 0 || c.w <= 0 || c.h <= 0) return;
-        octx.drawImage(this.sheetImage, s.x, s.y, s.w, s.h, c.x, c.y, c.w, c.h);
+        const sheetId = reg.sheetId || 'main';
+        const img = this.sheetImages.get(sheetId) ?? (sheetId === 'main' ? this.sheetImage : null);
+        if (!img) {
+            this.notifySheetNeededOnce(sheetId);
+            return;
+        }
+        octx.drawImage(img, s.x, s.y, s.w, s.h, c.x, c.y, c.w, c.h);
     }
 }

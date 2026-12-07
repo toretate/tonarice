@@ -2,7 +2,7 @@
 import { ref, onMounted, computed, onUnmounted, watch, nextTick } from 'vue';
 import { MascotImageSetBuilder } from '../mascots/MascotImageSetBuilder';
 import { SlotRigRenderer } from '../mascots/SlotRigRenderer';
-import { resolveActiveSlotRigRef, resolveSlotRigSheetPath } from '../mascots/slot-rig-resolver';
+import { resolveActiveSlotRigRef, resolveSlotRigSheetEntries, resolveSlotRigSheetPath } from '../mascots/slot-rig-resolver';
 import type MascotAsset from '../mascots/mascot-asset';
 import type { SlotRigManifest } from '../mascots/slot-rig-types';
 import { useConfigStore } from '../store/config';
@@ -712,7 +712,11 @@ const loadSlotRig = async (manifestUrl: string, sheetImageUrlHint: string, reque
             throw new Error('slot_rig.json に regions 定義がありません');
         }
 
-        const resolvedSheetRelative = resolveSlotRigSheetPath(
+        const sheetEntries = resolveSlotRigSheetEntries(
+            { manifestPath: manifestUrl, sheetImagePath: sheetImageUrlHint || undefined },
+            manifest,
+        );
+        const resolvedSheetRelative = sheetEntries.main || resolveSlotRigSheetPath(
             { manifestPath: manifestUrl, sheetImagePath: sheetImageUrlHint || undefined },
             manifest,
         );
@@ -726,7 +730,31 @@ const loadSlotRig = async (manifestUrl: string, sheetImageUrlHint: string, reque
         }
 
         if (slotRigRenderer) {
+            const loadingExtraSheets = new Set<string>();
+            const ensureExtraSheetLoaded = (sheetId: string) => {
+                if (!sheetId || sheetId === 'main' || loadingExtraSheets.has(sheetId)) return;
+                const rel = sheetEntries[sheetId];
+                if (!rel) return;
+                loadingExtraSheets.add(sheetId);
+                loadSheetImage(resolveImageUrl(rel))
+                    .then((img) => {
+                        if (myGeneration !== slotRigLoadGeneration || !slotRigRenderer) return;
+                        slotRigRenderer.setSheetImage(sheetId, img);
+                        notifySlotRigBounds();
+                    })
+                    .catch((sheetErr) => {
+                        console.warn(`[MascotViewer] 追加シート '${sheetId}' の遅延ロードに失敗しました:`, sheetErr);
+                    });
+            };
+
             slotRigRenderer.setRig(manifest, sheetImage);
+            slotRigRenderer.setOnSheetNeeded(ensureExtraSheetLoaded);
+            slotRigRenderer.setOnSequenceComplete(() => {
+                if (myGeneration !== slotRigLoadGeneration) return;
+                if (currentAction.value !== 'idle') {
+                    mascotStore.setAction('idle');
+                }
+            });
             slotRigRenderer.setState({
                 emotion: currentEmotion.value,
                 actionId: effectiveSlotRigActionId.value,
@@ -734,6 +762,13 @@ const loadSlotRig = async (manifestUrl: string, sheetImageUrlHint: string, reque
             });
             slotRigRenderer.renderFrame();
             slotRigRenderer.start();
+
+            // 追加シート（静止アクションページ・動的モーションシート）をバックグラウンドで遅延ロード
+            for (const sid of Object.keys(sheetEntries)) {
+                if (sid !== 'main') {
+                    ensureExtraSheetLoaded(sid);
+                }
+            }
         }
 
         loadedSlotRigManifest.value = manifest;

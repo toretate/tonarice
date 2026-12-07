@@ -26,6 +26,7 @@ import BackgroundRemovalModal from './mascot/BackgroundRemovalModal.vue';
 import PromptEditorModal from './mascot/PromptEditorModal.vue';
 import SpriteImportModal from './mascot/SpriteImportModal.vue';
 import MascotEmotionGrid from './components/MascotEmotionGrid.vue';
+import type { MascotSlotRigRef } from '../../mascots/slot-rig-types';
 
 
 interface MascotAsset {
@@ -39,6 +40,7 @@ interface MascotAsset {
     scale?: number;
     rotation?: number;
     expressions?: MascotAsset[];
+    slotRig?: MascotSlotRigRef;
 }
 
 interface MascotData {
@@ -49,6 +51,7 @@ interface MascotData {
     currentOutfitId?: string;
     currentPoseId?: string;
     defaultExpressionId?: string;
+    slotRig?: MascotSlotRigRef;
     aiConfig: {
         chat: { engine: string; model: string; temperature: number; };
         voice: { engine?: string; speaker_id?: number; style?: string; irodori_voice?: string; irodori_model?: string; irodori_lora?: string; irodori_speed?: number; irodori_caption?: string; };
@@ -115,6 +118,68 @@ const isBackgroundRemovalModalActive = ref(false);
 const isSpriteImportModalActive = ref(false);
 const isPromptModalActive = ref(false);
 const backgroundRemovalTargetOutfitId = ref<string | null>(null);
+const isImportingSlotRigZip = ref(false);
+
+const importSlotRigZipForMascot = async (targetOutfit?: MascotAsset) => {
+    if (isImportingSlotRigZip.value || !editingMascot.value?.id) return;
+    const file = await new Promise<File | null>((resolve) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.zip,application/zip';
+        input.onchange = () => resolve(input.files?.[0] ?? null);
+        input.click();
+    });
+    if (!file) return;
+
+    const outfitId = targetOutfit?.id || editingMascot.value.currentOutfitId || '';
+    const apiBase = configStore.useServer
+        ? `http://${configStore.serverHost}:${configStore.serverPort}`
+        : '';
+    const formData = new FormData();
+    formData.set('mascotId', editingMascot.value.id);
+    if (outfitId) {
+        formData.set('outfitId', outfitId);
+    }
+    formData.set('zip', file, file.name);
+
+    isImportingSlotRigZip.value = true;
+    try {
+        const response = await fetch(`${apiBase}/api/mascot-studio/import-zip`, {
+            method: 'POST',
+            credentials: 'include',
+            body: formData,
+        });
+        const data = await response.json().catch(() => ({})) as {
+            success?: boolean;
+            message?: string;
+            statusMessage?: string;
+            slotRig?: MascotSlotRigRef;
+            importedSheets?: string[];
+        };
+        if (!response.ok || data.success !== true) {
+            throw new Error(data.message || data.statusMessage || `ZIP インポートに失敗しました (HTTP ${response.status})`);
+        }
+        if (data.slotRig) {
+            if (outfitId && Array.isArray(editingMascot.value.assets?.outfits)) {
+                const matched = editingMascot.value.assets.outfits.find((o) => o.id === outfitId);
+                if (matched) {
+                    matched.slotRig = data.slotRig;
+                }
+            } else {
+                editingMascot.value.slotRig = data.slotRig;
+            }
+            await syncAndSave();
+            emit('save-settings');
+        }
+        const sheetCount = Array.isArray(data.importedSheets) ? data.importedSheets.length : 1;
+        alert(`SlotRig ZIP をインポートしました（シート ${sheetCount} 枚を反映）。`);
+    } catch (error) {
+        console.error('[MascotSettings] SlotRig ZIP インポートに失敗しました:', error);
+        alert(error instanceof Error ? error.message : 'SlotRig ZIP のインポートに失敗しました。');
+    } finally {
+        isImportingSlotRigZip.value = false;
+    }
+};
 
 // --- 立ち絵アセット（全身像）操作関数群 ---
 const addOutfitImage = async () => {
@@ -556,10 +621,12 @@ const updateOutfitNofacePath = ({ outfitId, nofacePath }: { outfitId: string; no
                 <MascotOutfitSettngs
                     v-else-if="activeMascotSubTab === 'outfit'"
                     :editing-mascot="editingMascot"
+                    :is-importing-slot-rig-zip="isImportingSlotRigZip"
                     @add-outfit="addOutfitImage"
                     @delete-outfit="deleteOutfit"
                     @background-removal="openBackgroundRemovalModal"
                     @set-main-outfit="setMainOutfit"
+                    @import-slot-rig-zip="importSlotRigZipForMascot"
                 />
     
                 <!-- サブタブ中身: プロフィール -->

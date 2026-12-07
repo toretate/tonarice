@@ -42,8 +42,20 @@ export interface SlotRigNormalizedFaceRect {
     height: number;
 }
 
+/** 複数シート構成時のシート定義 */
+export interface SlotRigSheetEntry {
+    /** マニフェストからの相対 PNG パス（例: "character_sheet.png", "actions/walk_sheet.png"） */
+    image: string;
+    width?: number;
+    height?: number;
+    scale?: number;
+    role?: string;
+}
+
 /** アトラス上の切り出し矩形と論理キャンバス上の配置矩形 */
 export interface SlotRigRegion {
+    /** 参照シート ID（省略時は "main"） */
+    sheetId?: string;
     sheet: SlotRigRect;
     canvasPos: SlotRigRect;
 }
@@ -76,9 +88,44 @@ export interface SlotRigMotion {
     breathAmp?: number;
 }
 
+/** 動的モーションシーケンスの 1 フレーム定義 */
+export interface SlotRigSequenceFrame {
+    id: string;
+    sheet: SlotRigRect;
+    canvasPos: SlotRigRect;
+    durationMs?: number;
+    headTopY?: number;
+    footBottomY?: number;
+    faceMode?: 'baked' | 'slot';
+}
+
+/** 動的モーションシーケンスの移動パラメータ */
+export interface SlotRigSequenceLocomotion {
+    vx?: number;
+    facing?: 'right' | 'left' | 'front';
+    allowMirror?: boolean;
+}
+
+/** 動的モーションシーケンス（パラパラアニメ）定義 */
+export interface SlotRigSequenceConfig {
+    sheetId?: string;
+    sheetImage: string;
+    sheetSize?: {
+        width: number;
+        height: number;
+    };
+    sheetScale?: number;
+    fps?: number;
+    loop?: 'cycle' | 'oneshot' | 'pingpong';
+    locomotion?: SlotRigSequenceLocomotion;
+    frames: SlotRigSequenceFrame[];
+}
+
 /** アクション（ポーズ／動作）定義 */
 export interface SlotRigActionEntry {
     label?: string;
+    /** 静止ベース ("static" / 省略時) または動的パラパラアニメ ("sequence") */
+    kind?: 'static' | 'sequence';
     baseRegion?: string;
     mouthSet?: string;
     motion?: SlotRigMotion;
@@ -89,6 +136,8 @@ export interface SlotRigActionEntry {
     emotionMode?: 'inherit' | 'override_only';
     /** アクション専用の表情上書きマップ */
     emotions?: Record<string, SlotRigEmotionEntry>;
+    /** kind === "sequence" 時の連番フレーム定義 */
+    sequence?: SlotRigSequenceConfig;
 }
 
 /** slot_rig.json マニフェスト全体 */
@@ -117,6 +166,8 @@ export interface SlotRigManifest {
     emotions?: Record<string, SlotRigEmotionEntry>;
     actions?: Record<string, SlotRigActionEntry>;
     regions?: Record<string, SlotRigRegion>;
+    /** 複数シート定義マップ（省略時は sheetImage 単一シートとして扱う） */
+    sheets?: Record<string, SlotRigSheetEntry>;
     sheetImage?: string;
     sheetSize?: {
         width: number;

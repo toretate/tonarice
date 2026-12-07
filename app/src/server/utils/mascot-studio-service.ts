@@ -9,7 +9,8 @@ import { PYTHON_DIR, resolveMascotPath } from './paths';
 const execFileAsync = promisify(execFile);
 
 const MASCOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const REGION_NAME_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+){0,3}$/;
+const OUTFIT_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+const REGION_NAME_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+){0,4}$/;
 const SLOT_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -28,13 +29,20 @@ export interface UserSlotRigPaths {
     rigDir: string;
     manifestPath: string;
     sheetImagePath: string;
+    relativeRigRoot: string;
     manifestUrl: string;
     sheetImageBaseUrl: string;
+    outfitId?: string;
 }
 
 /** マスコット ID の妥当性を検証する。 */
 export function isValidStudioMascotId(value: string): boolean {
     return MASCOT_ID_RE.test(value);
+}
+
+/** 衣装 ID の妥当性を検証する。 */
+export function isValidStudioOutfitId(value: string): boolean {
+    return OUTFIT_ID_RE.test(value);
 }
 
 /** リージョン名の妥当性（トラバーサル防止含む）を検証する。 */
@@ -58,14 +66,21 @@ export function isPngBuffer(buffer: Buffer | Uint8Array): boolean {
     return Buffer.from(buffer).subarray(0, 8).equals(PNG_SIGNATURE);
 }
 
-/** ユーザーが所有するマスコット配下のパス群を解決し、境界逸脱を防ぐ。 */
-export function resolveUserSlotRigPaths(userId: string, mascotId: string): UserSlotRigPaths {
+/** ユーザーが所有するマスコット配下のパス群を解決し、境界逸脱を防ぐ（outfitId 指定時は衣装別 slot_rig/ を返す）。 */
+export function resolveUserSlotRigPaths(userId: string, mascotId: string, outfitId?: string): UserSlotRigPaths {
     if (!isValidStudioMascotId(userId) || !isValidStudioMascotId(mascotId)) {
         throw createError({ statusCode: 400, message: 'ユーザー ID またはマスコット ID が無効です。' });
     }
+    const cleanOutfitId = typeof outfitId === 'string' ? outfitId.trim() : '';
+    if (cleanOutfitId && !isValidStudioOutfitId(cleanOutfitId)) {
+        throw createError({ statusCode: 400, message: '衣装 ID が無効です。' });
+    }
     const relativeRoot = `/mascots/users/${userId}/${mascotId}`;
+    const relativeRigRoot = cleanOutfitId
+        ? `${relativeRoot}/outfits/${cleanOutfitId}/slot_rig`
+        : `${relativeRoot}/slot_rig`;
     const mascotDir = path.resolve(resolveMascotPath(relativeRoot));
-    const rigDir = path.resolve(resolveMascotPath(`${relativeRoot}/slot_rig`));
+    const rigDir = path.resolve(resolveMascotPath(relativeRigRoot));
     const rel = path.relative(mascotDir, rigDir);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
         throw createError({ statusCode: 400, message: 'スロットリグ保存先パスが不正です。' });
@@ -76,8 +91,10 @@ export function resolveUserSlotRigPaths(userId: string, mascotId: string): UserS
         rigDir,
         manifestPath: path.resolve(rigDir, 'slot_rig.json'),
         sheetImagePath: path.resolve(rigDir, 'character_sheet.png'),
-        manifestUrl: `${relativeRoot}/slot_rig/slot_rig.json`,
-        sheetImageBaseUrl: `${relativeRoot}/slot_rig/character_sheet.png`,
+        relativeRigRoot,
+        manifestUrl: `${relativeRigRoot}/slot_rig.json`,
+        sheetImageBaseUrl: `${relativeRigRoot}/character_sheet.png`,
+        ...(cleanOutfitId ? { outfitId: cleanOutfitId } : {}),
     };
 }
 
@@ -139,43 +156,70 @@ export function validateSlotRigManifest(raw: unknown): Record<string, unknown> {
     return obj;
 }
 
-/** mascot_config.json が存在する場合のみ既存データを壊さずに slotRig 参照情報を同期する。 */
+/** mascot_config.json が存在する場合のみ既存データを壊さずに slotRig 参照情報を同期する（outfitId 指定時は該当衣装へ同期）。 */
 export function syncMascotConfigSlotRig(
     userId: string,
     mascotId: string,
     manifest: Record<string, unknown>,
-): void {
-    const paths = resolveUserSlotRigPaths(userId, mascotId);
+    outfitId?: string,
+): Record<string, unknown> | null {
+    const paths = resolveUserSlotRigPaths(userId, mascotId, outfitId);
     if (!fs.existsSync(paths.mascotConfigPath)) {
-        return;
+        return null;
     }
     const existing = JSON.parse(fs.readFileSync(paths.mascotConfigPath, 'utf8')) as Record<string, unknown>;
     const sheetImage = path.basename(String(manifest.sheetImage || 'character_sheet.png'));
     const versionTag = Date.now();
-    const relativeRigRoot = `/mascots/users/${userId}/${mascotId}/slot_rig`;
+    const slotRigMeta = {
+        format: String(manifest.format || 'tonarice_slot_rig_v1'),
+        manifestPath: `${paths.relativeRigRoot}/slot_rig.json?v=${versionTag}`,
+        sheetImagePath: `${paths.relativeRigRoot}/${sheetImage}?v=${versionTag}`,
+        updatedAt: new Date().toISOString(),
+    };
+
+    if (paths.outfitId) {
+        const assets = (existing.assets && typeof existing.assets === 'object' ? existing.assets : {}) as Record<string, unknown>;
+        const outfits = Array.isArray(assets.outfits) ? [...(assets.outfits as Array<Record<string, unknown>>)] : [];
+        const idx = outfits.findIndex((o) => o && typeof o === 'object' && o.id === paths.outfitId);
+        if (idx < 0) {
+            throw createError({ statusCode: 404, message: `指定した衣装が見つかりません: ${paths.outfitId}` });
+        }
+        outfits[idx] = {
+            ...outfits[idx],
+            slotRig: slotRigMeta,
+        };
+        const updated: Record<string, unknown> = {
+            ...existing,
+            assets: {
+                ...assets,
+                outfits,
+            },
+        };
+        atomicWriteFileSync(paths.mascotConfigPath, JSON.stringify(updated, null, 4));
+        return slotRigMeta;
+    }
 
     const updated: Record<string, unknown> = {
         ...existing,
-        slotRig: {
-            format: String(manifest.format || 'tonarice_slot_rig_v1'),
-            manifestPath: `${relativeRigRoot}/slot_rig.json?v=${versionTag}`,
-            sheetImagePath: `${relativeRigRoot}/${sheetImage}?v=${versionTag}`,
-            updatedAt: new Date().toISOString(),
-        },
+        slotRig: slotRigMeta,
     };
     atomicWriteFileSync(paths.mascotConfigPath, JSON.stringify(updated, null, 4));
+    return slotRigMeta;
 }
 
-/** 現在の slot_rig 状態をクライアント返却用ペイロードへ整形する。 */
-export function readSlotRigPayload(userId: string, mascotId: string) {
-    const paths = resolveUserSlotRigPaths(userId, mascotId);
+/** 現在の slot_rig 状態をクライアント返却用ペイロードへ整形する（複数シート URL マップ含む）。 */
+export function readSlotRigPayload(userId: string, mascotId: string, outfitId?: string) {
+    const paths = resolveUserSlotRigPaths(userId, mascotId, outfitId);
     if (!fs.existsSync(paths.manifestPath)) {
         return {
             success: true,
             exists: false,
             mascotId,
+            ...(paths.outfitId ? { outfitId: paths.outfitId } : {}),
             manifest: null,
             sheetImageUrl: null,
+            sheetUrls: {} as Record<string, string>,
+            cachedMotionSources: {} as Record<string, { hasVideo: boolean; hasGrid: boolean }>,
             manifestUrl: null,
         };
     }
@@ -185,18 +229,71 @@ export function readSlotRigPayload(userId: string, mascotId: string) {
         ? Math.trunc(fs.statSync(paths.sheetImagePath).mtimeMs)
         : Date.now();
 
+    const sheetUrls: Record<string, string> = {};
+    const addSheetUrl = (sheetId: string, relPath: unknown) => {
+        if (!sheetId || typeof relPath !== 'string' || !relPath.trim()) return;
+        const cleanRel = relPath.trim().replace(/^\/+/, '');
+        if (cleanRel.includes('..') || cleanRel.includes('\\')) return;
+        const abs = path.resolve(paths.rigDir, cleanRel);
+        const relCheck = path.relative(paths.rigDir, abs);
+        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck) || !fs.existsSync(abs)) return;
+        const fileVer = Math.trunc(fs.statSync(abs).mtimeMs);
+        sheetUrls[sheetId] = `${paths.relativeRigRoot}/${cleanRel}?v=${fileVer}`;
+    };
+
+    addSheetUrl('main', manifest.sheetImage || 'character_sheet.png');
+    if (manifest.sheets && typeof manifest.sheets === 'object' && !Array.isArray(manifest.sheets)) {
+        for (const [sid, info] of Object.entries(manifest.sheets as Record<string, unknown>)) {
+            if (info && typeof info === 'object') {
+                addSheetUrl(sid, (info as Record<string, unknown>).image);
+            }
+        }
+    }
+    if (manifest.actions && typeof manifest.actions === 'object' && !Array.isArray(manifest.actions)) {
+        for (const [aid, act] of Object.entries(manifest.actions as Record<string, unknown>)) {
+            if (!act || typeof act !== 'object') continue;
+            const seq = (act as Record<string, unknown>).sequence;
+            if (seq && typeof seq === 'object') {
+                const seqObj = seq as Record<string, unknown>;
+                addSheetUrl(String(seqObj.sheetId || aid), seqObj.sheetImage);
+            }
+        }
+    }
+
+    const cachedMotionSources: Record<string, { hasVideo: boolean; hasGrid: boolean }> = {};
+    const motionCacheDir = path.join(paths.rigDir, 'ai_raw', 'motion');
+    if (fs.existsSync(motionCacheDir)) {
+        for (const entry of fs.readdirSync(motionCacheDir, { withFileTypes: true })) {
+            if (!entry.isFile()) continue;
+            const videoMatch = entry.name.match(/^([a-zA-Z0-9_-]{1,40})_video\.(mp4|webm|mov|mkv|avi|m4v)$/i);
+            if (videoMatch) {
+                const aid = videoMatch[1];
+                cachedMotionSources[aid] = { ...(cachedMotionSources[aid] ?? { hasVideo: false, hasGrid: false }), hasVideo: true };
+                continue;
+            }
+            const gridMatch = entry.name.match(/^([a-zA-Z0-9_-]{1,40})_grid_raw\.png$/i);
+            if (gridMatch) {
+                const aid = gridMatch[1];
+                cachedMotionSources[aid] = { ...(cachedMotionSources[aid] ?? { hasVideo: false, hasGrid: false }), hasGrid: true };
+            }
+        }
+    }
+
     return {
         success: true,
         exists: true,
         mascotId,
+        ...(paths.outfitId ? { outfitId: paths.outfitId } : {}),
         manifest,
-        sheetImageUrl: `${paths.sheetImageBaseUrl}?v=${version}`,
+        sheetImageUrl: sheetUrls.main || `${paths.sheetImageBaseUrl}?v=${version}`,
+        sheetUrls,
+        cachedMotionSources,
         manifestUrl: `${paths.manifestUrl}?v=${version}`,
     };
 }
 
 /** python-services/mascot_studio.slot_cli をサブプロセスで実行して JSON 結果を返す。 */
-export async function runSlotStudioCli(args: string[]): Promise<Record<string, unknown>> {
+export async function runSlotStudioCli(args: string[], timeoutMs = 60_000): Promise<Record<string, unknown>> {
     const pythonBin = process.env.MASCOT_STUDIO_PYTHON
         ?? path.join(PYTHON_DIR, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python');
 
@@ -207,7 +304,7 @@ export async function runSlotStudioCli(args: string[]): Promise<Record<string, u
             ['-m', 'mascot_studio.slot_cli', ...args],
             {
                 cwd: PYTHON_DIR,
-                timeout: 60_000,
+                timeout: timeoutMs,
                 maxBuffer: 10 * 1024 * 1024,
             },
         );

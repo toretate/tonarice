@@ -4,6 +4,7 @@ import { useConfigStore } from '../../../store/config';
 import { autoAlignBatch, CONFIDENCE_THRESHOLD } from '../../../skills/expression-alignment/auto-align-v2';
 import { isValidImageSource } from '../../../skills/expression-alignment/expression-auto-align';
 import { MascotImageSetBuilder } from '../../../mascots/MascotImageSetBuilder';
+import type { MascotSlotRigRef } from '../../../mascots/slot-rig-types';
 import { resolveMascotImageUrl } from '../../../utils/mascot-image-url';
 import {
     blobToDataUrl,
@@ -25,6 +26,7 @@ export interface MascotAsset {
     scale?: number;
     rotation?: number;
     expressions?: MascotAsset[];
+    slotRig?: MascotSlotRigRef;
 }
 
 export interface MascotData {
@@ -35,6 +37,7 @@ export interface MascotData {
     currentOutfitId?: string;
     currentPoseId?: string;
     defaultExpressionId?: string;
+    slotRig?: MascotSlotRigRef;
     aiConfig: {
         chat: {
             engine: string;

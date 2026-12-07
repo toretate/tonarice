@@ -106,6 +106,50 @@ export function resolveSlotRigSheetPath(
     return `${dirPrefix}${sheetFileName}${querySuffix}`;
 }
 
+/** マニフェストが参照する全シート（main / sheets / sequence）の相対パス解決済みマップを返す。 */
+export function resolveSlotRigSheetEntries(
+    slotRigRef: MascotSlotRigRef,
+    manifest?: Partial<SlotRigManifest> | null,
+): Record<string, string> {
+    const rawManifestPath = slotRigRef.manifestPath || '';
+    const queryIndex = rawManifestPath.indexOf('?');
+    const basePath = queryIndex >= 0 ? rawManifestPath.slice(0, queryIndex) : rawManifestPath;
+    const querySuffix = queryIndex >= 0 ? rawManifestPath.slice(queryIndex) : '';
+    const lastSlash = basePath.lastIndexOf('/');
+    const dirPrefix = lastSlash >= 0 ? basePath.slice(0, lastSlash + 1) : '';
+
+    const entries: Record<string, string> = {
+        main: resolveSlotRigSheetPath(slotRigRef, manifest),
+    };
+
+    const resolveRelativeSheet = (relPath: string | undefined): string | null => {
+        if (!relPath || typeof relPath !== 'string') return null;
+        const clean = relPath.trim().replace(/^\/+/, '');
+        if (!clean || clean.includes('..') || clean.includes('\\')) return null;
+        return `${dirPrefix}${clean}${querySuffix}`;
+    };
+
+    if (manifest?.sheets && typeof manifest.sheets === 'object') {
+        for (const [sheetId, info] of Object.entries(manifest.sheets)) {
+            if (!sheetId || sheetId === 'main') continue;
+            const resolved = resolveRelativeSheet(info?.image);
+            if (resolved) entries[sheetId] = resolved;
+        }
+    }
+
+    if (manifest?.actions && typeof manifest.actions === 'object') {
+        for (const [actionId, act] of Object.entries(manifest.actions)) {
+            if (act?.kind !== 'sequence' || !act.sequence?.sheetImage) continue;
+            const sheetId = act.sequence.sheetId || actionId;
+            if (entries[sheetId]) continue;
+            const resolved = resolveRelativeSheet(act.sequence.sheetImage);
+            if (resolved) entries[sheetId] = resolved;
+        }
+    }
+
+    return entries;
+}
+
 /** faceRect ({x, y, width, height} または後方互換 {x, y, w, h}) を正規化して返す。 */
 export function normalizeSlotRigFaceRect(
     faceRect: SlotRigFaceRect | null | undefined,

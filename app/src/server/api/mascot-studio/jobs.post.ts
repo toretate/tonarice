@@ -13,9 +13,20 @@ import {
 } from '../../utils/mascot-studio-service';
 import { resolveMascotPath } from '../../utils/paths';
 
-const ALLOWED_KINDS = new Set<StudioJobKind>(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions', 'reextract-actions']);
-const ALLOWED_PROVIDERS = new Set(['gemini', 'local']);
+const ALLOWED_KINDS = new Set<StudioJobKind>([
+    'generate-base',
+    'generate-emotion',
+    'generate-action',
+    'generate-motion-action',
+    'reextract-emotions',
+    'reextract-actions',
+]);
+const ALLOWED_PROVIDERS = new Set(['gemini', 'gemini-omni', 'comfyui', 'comfyui-i2v', 'local']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
+const ALLOWED_VIDEO_ASPECT_RATIOS = new Set(['9:16', '16:9']);
+const ALLOWED_VIDEO_RESOLUTIONS = new Set(['360p', '720p', '1080p', '4k']);
+const ALLOWED_VIDEO_EXTRACT_MODES = new Set(['auto', 'loop', 'oneshot']);
+const ALLOWED_LOOP_MODES = new Set(['cycle', 'oneshot', 'pingpong']);
 const MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/;
 
 interface JobPostBody {
@@ -32,6 +43,18 @@ interface JobPostBody {
     mouthSet?: unknown;
     model?: unknown;
     sourceImagePath?: unknown;
+    reuseRaw?: unknown;
+    videoFrames?: unknown;
+    videoAspectRatio?: unknown;
+    videoResolution?: unknown;
+    videoDuration?: unknown;
+    videoExtractMode?: unknown;
+    startSec?: unknown;
+    endSec?: unknown;
+    fps?: unknown;
+    loop?: unknown;
+    startActionId?: unknown;
+    endActionId?: unknown;
 }
 
 export default defineEventHandler(async (event) => {
@@ -48,7 +71,7 @@ export default defineEventHandler(async (event) => {
         : (kind === 'generate-base' ? 'local' : 'gemini');
     const style = typeof body?.style === 'string' && body.style.trim() ? body.style.trim() : 'auto';
     const label = typeof body?.label === 'string' ? body.label.trim().slice(0, 60) : '';
-    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 600) : '';
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 8000) : '';
     const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : '';
 
     if (!isValidStudioMascotId(mascotId)) {
@@ -73,7 +96,9 @@ export default defineEventHandler(async (event) => {
     }
 
     const isReextract = kind === 'reextract-emotions' || kind === 'reextract-actions';
-    const envFile = !isReextract && provider === 'gemini' ? resolveDefaultEnvFile() : undefined;
+    const envFile = !isReextract && (provider === 'gemini' || provider === 'gemini-omni' || provider === 'comfyui' || provider === 'comfyui-i2v')
+        ? resolveDefaultEnvFile()
+        : undefined;
     let cliArgs: string[] = [];
     let initialProgress = 'AI 生成ジョブを開始しました…';
 
@@ -155,6 +180,92 @@ export default defineEventHandler(async (event) => {
         if (label) cliArgs.push('--label', label);
         if (prompt) cliArgs.push('--prompt', prompt);
         initialProgress = `感情 '${emotionId}' の 5 パーツを生成しています…`;
+    } else if (kind === 'generate-motion-action') {
+        if (!fs.existsSync(paths.manifestPath)) {
+            throw createError({ statusCode: 404, message: '先に Step 1 でスロットリグを初期化してください。' });
+        }
+        const actionId = typeof body?.actionId === 'string' ? body.actionId.trim() : '';
+        if (!isValidSlotId(actionId)) {
+            throw createError({ statusCode: 400, message: 'アクション ID が不正です。' });
+        }
+        const videoAspectRatio = typeof body?.videoAspectRatio === 'string' && body.videoAspectRatio.trim()
+            ? body.videoAspectRatio.trim()
+            : '9:16';
+        const videoResolution = typeof body?.videoResolution === 'string' && body.videoResolution.trim()
+            ? body.videoResolution.trim()
+            : '720p';
+        const videoExtractMode = typeof body?.videoExtractMode === 'string' && body.videoExtractMode.trim()
+            ? body.videoExtractMode.trim()
+            : 'auto';
+        const loopMode = typeof body?.loop === 'string' ? body.loop.trim() : '';
+        if (!ALLOWED_VIDEO_ASPECT_RATIOS.has(videoAspectRatio)) {
+            throw createError({ statusCode: 400, message: '動画アスペクト比が不正です。' });
+        }
+        if (!ALLOWED_VIDEO_RESOLUTIONS.has(videoResolution)) {
+            throw createError({ statusCode: 400, message: '動画解像度が不正です。' });
+        }
+        if (!ALLOWED_VIDEO_EXTRACT_MODES.has(videoExtractMode)) {
+            throw createError({ statusCode: 400, message: '動画抽出モードが不正です。' });
+        }
+        if (loopMode && !ALLOWED_LOOP_MODES.has(loopMode)) {
+            throw createError({ statusCode: 400, message: 'ループモードが不正です。' });
+        }
+        cliArgs = [
+            'generate-motion-action',
+            '--rig-dir',
+            paths.rigDir,
+            '--action',
+            actionId,
+            '--provider',
+            provider,
+            '--video-aspect-ratio',
+            videoAspectRatio,
+            '--video-resolution',
+            videoResolution,
+            '--video-extract-mode',
+            videoExtractMode,
+        ];
+        if (label) cliArgs.push('--label', label);
+        if (prompt) cliArgs.push('--prompt', prompt);
+        if (body?.reuseRaw === true) cliArgs.push('--reuse-raw');
+        if (body?.videoFrames !== undefined && Number.isFinite(Number(body.videoFrames))) {
+            const vf = Math.max(4, Math.min(32, Math.round(Number(body.videoFrames))));
+            cliArgs.push('--video-frames', String(vf));
+        }
+        const isComfyProvider = provider === 'comfyui' || provider === 'comfyui-i2v';
+        const startActionId = typeof body?.startActionId === 'string' ? body.startActionId.trim() : '';
+        const endActionId = typeof body?.endActionId === 'string' ? body.endActionId.trim() : '';
+        if (startActionId && !isValidSlotId(startActionId)) {
+            throw createError({ statusCode: 400, message: '始点ポーズアクション ID が不正です。' });
+        }
+        if (endActionId && endActionId !== 'same' && !isValidSlotId(endActionId)) {
+            throw createError({ statusCode: 400, message: '終点ポーズアクション ID が不正です。' });
+        }
+        if (startActionId) cliArgs.push('--start-action', startActionId);
+        if (body?.endActionId !== undefined && body?.endActionId !== null) {
+            cliArgs.push('--end-action', endActionId);
+        }
+        if (body?.videoDuration !== undefined && body?.videoDuration !== null && String(body.videoDuration).trim() !== '') {
+            const minDur = isComfyProvider ? 2 : 3;
+            const maxDur = isComfyProvider ? 15 : 10;
+            const vd = Math.max(minDur, Math.min(maxDur, Math.round(Number(body.videoDuration))));
+            cliArgs.push('--video-duration', String(vd));
+        }
+        if (body?.startSec !== undefined && body?.startSec !== null && String(body.startSec).trim() !== '') {
+            const ss = Number(body.startSec);
+            if (Number.isFinite(ss) && ss >= 0) cliArgs.push('--start-sec', String(ss));
+        }
+        if (body?.endSec !== undefined && body?.endSec !== null && String(body.endSec).trim() !== '') {
+            const es = Number(body.endSec);
+            if (Number.isFinite(es) && es > 0) cliArgs.push('--end-sec', String(es));
+        }
+        if (body?.fps !== undefined && Number.isFinite(Number(body.fps)) && Number(body.fps) > 0) {
+            cliArgs.push('--fps', String(Math.max(1, Math.min(30, Math.round(Number(body.fps))))));
+        }
+        if (loopMode) cliArgs.push('--loop', loopMode);
+        initialProgress = body?.reuseRaw === true
+            ? `保存済みデータから動的アクション '${actionId}' を再生成しています…`
+            : `動的アクション '${actionId}' を生成しています…`;
     } else {
         if (!fs.existsSync(paths.manifestPath)) {
             throw createError({ statusCode: 404, message: '先に Step 1 でスロットリグを初期化してください。' });

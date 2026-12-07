@@ -147,4 +147,65 @@ describe('SlotRigRenderer.ts', () => {
             3, expect.anything(), 1700, 0, 150, 50, 425, 200, 150, 50,
         );
     });
+
+    it('renderFrame_複数シート遅延ロード中は前ポーズを維持しシート到着後にsequenceフレームとheadTopYを描画すること', () => {
+        const mainImg = { tag: 'main' } as unknown as HTMLImageElement;
+        const spinImg = { tag: 'spin' } as unknown as HTMLImageElement;
+        const onSheetNeeded = vi.fn();
+        const onComplete = vi.fn();
+
+        const manifest: SlotRigManifest = {
+            ...createSampleManifest(),
+            sheets: {
+                main: { image: 'character_sheet.png', width: 2048, height: 2048 },
+                spin: { image: 'actions/spin_sheet.png', width: 2048, height: 2048, role: 'sequence' },
+            },
+            actions: {
+                ...createSampleManifest().actions,
+                spin: {
+                    label: '回転する',
+                    kind: 'sequence',
+                    sequence: {
+                        sheetId: 'spin',
+                        sheetImage: 'actions/spin_sheet.png',
+                        fps: 10,
+                        loop: 'oneshot',
+                        frames: [
+                            { id: 'spin_00', sheet: { x: 10, y: 20, w: 300, h: 900 }, canvasPos: { x: 360, y: 120, w: 300, h: 900 }, headTopY: 120 },
+                            { id: 'spin_01', sheet: { x: 320, y: 20, w: 300, h: 900 }, canvasPos: { x: 360, y: 110, w: 300, h: 900 }, headTopY: 110 },
+                        ],
+                    },
+                },
+            },
+        };
+
+        renderer.setRig(manifest, mainImg);
+        renderer.setOnSheetNeeded(onSheetNeeded);
+        renderer.setOnSequenceComplete(onComplete);
+        renderer.setState({ actionId: 'idle', emotion: 'normal', isSpeaking: false });
+
+        // spin シート未ロードのまま spin へ切替 -> onSheetNeeded が呼ばれ、オフスクリーンは消されない
+        offscreenCtx.clearRect.mockClear();
+        offscreenCtx.drawImage.mockClear();
+        renderer.setState({ actionId: 'spin' });
+        expect(onSheetNeeded).toHaveBeenCalledWith('spin');
+        expect(offscreenCtx.clearRect).not.toHaveBeenCalled();
+
+        // シート到着後に 1 コマ目が描画され、headTopY が反映される
+        offscreenCtx.drawImage.mockClear();
+        renderer.setSheetImage('spin', spinImg);
+        expect(offscreenCtx.drawImage).toHaveBeenCalledWith(spinImg, 10, 20, 300, 900, 360, 120, 300, 900);
+        expect(renderer.getCurrentHeadTopY()).toBe(120);
+
+        // 0.15 秒後に 2 コマ目へ進み、0.25 秒後に oneshot 完了通知が 1 回だけ飛ぶ
+        offscreenCtx.drawImage.mockClear();
+        renderer.renderFrame(1150);
+        expect(offscreenCtx.drawImage).toHaveBeenCalledWith(spinImg, 320, 20, 300, 900, 360, 110, 300, 900);
+        expect(renderer.getCurrentHeadTopY()).toBe(110);
+        expect(onComplete).not.toHaveBeenCalled();
+
+        renderer.renderFrame(1250);
+        expect(onComplete).toHaveBeenCalledTimes(1);
+        expect(onComplete).toHaveBeenCalledWith('spin');
+    });
 });

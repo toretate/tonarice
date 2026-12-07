@@ -3,6 +3,8 @@ import Button from 'primevue/button';
 import { useConfigStore } from '../../../store/config';
 import { resolveMascotImageUrl } from '../../../utils/mascot-image-url';
 
+import type { MascotSlotRigRef } from '../../../mascots/slot-rig-types';
+
 interface MascotAsset {
     id: string;
     name: string;
@@ -13,6 +15,7 @@ interface MascotAsset {
     scale?: number;
     rotation?: number;
     expressions?: MascotAsset[];
+    slotRig?: MascotSlotRigRef;
 }
 
 interface MascotData {
@@ -23,6 +26,7 @@ interface MascotData {
     currentOutfitId?: string;
     currentPoseId?: string;
     defaultExpressionId?: string;
+    slotRig?: MascotSlotRigRef;
     aiConfig: {
         chat: {
             engine: string;
@@ -49,6 +53,7 @@ interface MascotData {
 
 const props = defineProps<{
     editingMascot: MascotData;
+    isImportingSlotRigZip?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -56,6 +61,7 @@ const emit = defineEmits<{
     (e: 'delete-outfit', outfit: MascotAsset): void;
     (e: 'background-removal', outfit: MascotAsset): void;
     (e: 'set-main-outfit', outfit: MascotAsset): void;
+    (e: 'import-slot-rig-zip', outfit?: MascotAsset): void;
 }>();
 
 const configStore = useConfigStore();
@@ -89,6 +95,15 @@ const resolveImageUrl = (path: string | undefined | null): string => {
                 class="p-button-primary p-button-sm flex-1"
                 @click="emit('add-outfit')"
             />
+            <Button
+                label="SlotRig ZIP をインポート"
+                icon="pi pi-box"
+                class="p-button-secondary p-button-outlined p-button-sm"
+                :loading="Boolean(props.isImportingSlotRigZip)"
+                :disabled="Boolean(props.isImportingSlotRigZip)"
+                @click="emit('import-slot-rig-zip')"
+                title="mascot-editor から Export した複数シート対応 SlotRig ZIP を取り込みます"
+            />
         </div>
 
         <div class="form-field p-3 bg-white border-round border-1 border-gray-200 mt-2 flex flex-column gap-2">
@@ -107,15 +122,19 @@ const resolveImageUrl = (path: string | undefined | null): string => {
                     <div v-if="editingMascot.currentOutfitId === outfit.id" class="active-outfit-badge absolute" title="現在使用中">
                         <i class="pi pi-check-circle text-green-500 active-outfit-badge-icon"></i>
                     </div>
+                    <div v-if="outfit.slotRig?.manifestPath" class="rig-badge absolute" title="SlotRig 適用済み">
+                        Rig
+                    </div>
 
                     <div class="outfit-thumbnail flex align-items-center justify-content-center border-round bg-white overflow-hidden cursor-pointer" @click="emit('set-main-outfit', outfit)" title="クリックしてデフォルトの立ち絵に設定">
                         <img v-if="isImage(outfit.path)" :src="resolveImageUrl(outfit.path)" class="w-full h-full object-contain" />
                         <span v-else class="text-xs">{{ outfit.path }}</span>
                     </div>
                     
-                    <div class="flex gap-2 mt-2 w-full justify-content-center">
+                    <div class="flex gap-1 mt-2 w-full justify-content-center">
                         <Button icon="pi pi-trash" class="p-button-danger p-button-text p-button-sm" @click="emit('delete-outfit', outfit)" title="削除" />
                         <Button icon="pi pi-eraser" class="p-button-secondary p-button-text p-button-sm" @click="emit('background-removal', outfit)" title="背景削除" />
+                        <Button icon="pi pi-box" class="p-button-secondary p-button-text p-button-sm" :disabled="Boolean(props.isImportingSlotRigZip)" @click="emit('import-slot-rig-zip', outfit)" title="この衣装へ SlotRig ZIP をインポート" />
                         <Button :icon="editingMascot.currentOutfitId === outfit.id ? 'pi pi-star-fill text-yellow-500' : 'pi pi-star'" class="p-button-text p-button-sm" @click="emit('set-main-outfit', outfit)" title="メイン立ち絵に設定" />
                     </div>
                 </div>
@@ -151,6 +170,18 @@ const resolveImageUrl = (path: string | undefined | null): string => {
     top: 6px;
     right: 6px;
     z-index: 2;
+}
+
+.rig-badge {
+    top: 6px;
+    left: 6px;
+    z-index: 2;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background-color: var(--color-primary-subtle, #efeafe);
+    color: var(--color-primary, #7a5af8);
 }
 
 .active-outfit-badge-icon {

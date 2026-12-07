@@ -33,7 +33,9 @@ vi.mock('h3', async (importOriginal) => ({
     ),
 }));
 
+import handleImportZip from '../api/mascot-studio/import-zip.post';
 import handleInitRig from '../api/mascot-studio/init-rig.post';
+import { buildSlotRigZipFromEntries } from '../utils/slot-rig-zip';
 import handleResynthesizeMouth from '../api/mascot-studio/resynthesize-mouth.post';
 import handleSlotPart from '../api/mascot-studio/slot-part.post';
 import handleGetRig from '../api/mascot-studio/slot-rig.get';
@@ -228,5 +230,116 @@ describe('Mascot Studio Slot Rig API', () => {
             body: { mascotId: 'mascot_d', emotionId: 'normal', includeClose: true },
         } as never);
         expect(resynRes.updatedRegions).toEqual(['normal/mouthOpen2']);
+    });
+
+    it('import-zip_複数シートZIPを衣装別slot_rigへ検証展開し旧シート掃除と設定同期を行い不正ZIPを拒否する', async () => {
+        const mascotDir = path.join(testState.root, 'user_z', 'mascot_z');
+        const outfitRigDir = path.join(mascotDir, 'outfits', 'outfit_1', 'slot_rig');
+        mkdirSync(path.join(outfitRigDir, 'actions'), { recursive: true });
+        writeFileSync(
+            path.join(mascotDir, 'mascot_config.json'),
+            JSON.stringify({
+                id: 'mascot_z',
+                name: 'Z',
+                currentOutfitId: 'outfit_1',
+                assets: {
+                    outfits: [{ id: 'outfit_1', name: '通常衣装', path: '/mascots/users/user_z/mascot_z/outfits/outfit_1.png' }],
+                    expressions: [],
+                    poses: [],
+                },
+            }),
+            'utf8',
+        );
+        // 旧シート（展開後に掃除されるべき不要ファイル）
+        writeFileSync(path.join(outfitRigDir, 'actions_sheet_old.png'), png);
+        writeFileSync(path.join(outfitRigDir, 'actions', 'legacy_sheet.png'), png);
+
+        const multiManifest = {
+            ...createSampleManifest(),
+            sheets: {
+                main: { image: 'character_sheet.png', width: 2048, height: 2048, role: 'base_emotions' },
+                actions_0: { image: 'actions_sheet_0.png', width: 2048, height: 2048, role: 'static_actions' },
+                spin: { image: 'actions/spin_sheet.png', width: 2048, height: 2048, role: 'sequence' },
+            },
+            actions: {
+                idle: { label: '待機', baseRegion: 'base' },
+                spin: {
+                    label: '回転する',
+                    kind: 'sequence',
+                    sequence: {
+                        sheetId: 'spin',
+                        sheetImage: 'actions/spin_sheet.png',
+                        fps: 12,
+                        loop: 'cycle',
+                        frames: [{ id: 'spin_00', sheet: { x: 0, y: 0, w: 1, h: 1 }, canvasPos: { x: 0, y: 0, w: 1, h: 1 } }],
+                    },
+                },
+            },
+        };
+
+        const validZip = buildSlotRigZipFromEntries([
+            { name: 'slot_rig.json', data: Buffer.from(JSON.stringify(multiManifest), 'utf8'), compress: true },
+            { name: 'character_sheet.png', data: png, compress: false },
+            { name: 'actions_sheet_0.png', data: png, compress: false },
+            { name: 'actions/spin_sheet.png', data: png, compress: false },
+        ]);
+
+        const res = await handleImportZip({
+            context: { user: { id: 'user_z' } },
+            parts: [
+                { name: 'mascotId', data: Buffer.from('mascot_z') },
+                { name: 'outfitId', data: Buffer.from('outfit_1') },
+                { name: 'zip', type: 'application/zip', data: validZip },
+            ],
+        } as never);
+
+        expect(res.exists).toBe(true);
+        expect(res.outfitId).toBe('outfit_1');
+        expect(res.importedSheets.sort()).toEqual(['actions/spin_sheet.png', 'actions_sheet_0.png', 'character_sheet.png']);
+        expect(existsSync(path.join(outfitRigDir, 'actions_sheet_0.png'))).toBe(true);
+        expect(existsSync(path.join(outfitRigDir, 'actions', 'spin_sheet.png'))).toBe(true);
+        // 旧シートがクリーンアップされていること
+        expect(existsSync(path.join(outfitRigDir, 'actions_sheet_old.png'))).toBe(false);
+        expect(existsSync(path.join(outfitRigDir, 'actions', 'legacy_sheet.png'))).toBe(false);
+        // mascot_config.json の該当衣装に slotRig が同期されていること
+        const savedConfig = JSON.parse(readFileSync(path.join(mascotDir, 'mascot_config.json'), 'utf8'));
+        expect(savedConfig.assets.outfits[0].slotRig.manifestPath).toContain('/outfits/outfit_1/slot_rig/slot_rig.json?v=');
+
+        // 未認証 401
+        await expect(
+            handleImportZip({ context: {}, parts: [] } as never),
+        ).rejects.toMatchObject({ statusCode: 401 });
+
+        // 参照 PNG 欠落 ZIP を 400 で拒否
+        const missingPngZip = buildSlotRigZipFromEntries([
+            { name: 'slot_rig.json', data: Buffer.from(JSON.stringify(multiManifest), 'utf8'), compress: true },
+            { name: 'character_sheet.png', data: png, compress: false },
+        ]);
+        await expect(
+            handleImportZip({
+                context: { user: { id: 'user_z' } },
+                parts: [
+                    { name: 'mascotId', data: Buffer.from('mascot_z') },
+                    { name: 'outfitId', data: Buffer.from('outfit_1') },
+                    { name: 'zip', type: 'application/zip', data: missingPngZip },
+                ],
+            } as never),
+        ).rejects.toMatchObject({ statusCode: 400 });
+
+        // 不正拡張子入り ZIP を 400 で拒否
+        const badExtZip = buildSlotRigZipFromEntries([
+            { name: 'slot_rig.json', data: Buffer.from(JSON.stringify(createSampleManifest()), 'utf8'), compress: true },
+            { name: 'character_sheet.png', data: png, compress: false },
+            { name: 'evil.js', data: Buffer.from('alert(1)'), compress: false },
+        ]);
+        await expect(
+            handleImportZip({
+                context: { user: { id: 'user_z' } },
+                parts: [
+                    { name: 'mascotId', data: Buffer.from('mascot_z') },
+                    { name: 'zip', type: 'application/zip', data: badExtZip },
+                ],
+            } as never),
+        ).rejects.toMatchObject({ statusCode: 400 });
     });
 });

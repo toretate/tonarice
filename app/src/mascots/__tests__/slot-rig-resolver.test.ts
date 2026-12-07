@@ -5,6 +5,7 @@ import {
     resolveActiveSlotRigRef,
     resolveSlotRigAction,
     resolveSlotRigEmotion,
+    resolveSlotRigSheetEntries,
     resolveSlotRigSheetPath,
 } from '../slot-rig-resolver';
 import type { SlotRigManifest } from '../slot-rig-types';
@@ -200,5 +201,34 @@ describe('slot-rig-resolver.ts', () => {
         expect(overrideOnlyResolved.emotionId).toBe('normal');
         expect(overrideOnlyResolved.emotion.eye_open).toBe('actions/side/emotions/normal/eyeOpen');
         expect(overrideOnlyResolved.emotion.mouth_open).toBeUndefined();
+    });
+
+    it('resolveSlotRigSheetEntries_複数シートとsequenceシートのURLをクエリ維持で解決し危険パスを除外すること', () => {
+        const entries = resolveSlotRigSheetEntries(
+            { manifestPath: '/mascots/users/u1/m1/outfits/o1/slot_rig/slot_rig.json?v=123' },
+            {
+                sheetImage: 'character_sheet.png',
+                sheets: {
+                    main: { image: 'character_sheet.png' },
+                    actions_0: { image: 'actions_sheet_0.png' },
+                    evil: { image: '../secret.png' },
+                },
+                actions: {
+                    spin: {
+                        kind: 'sequence',
+                        sequence: {
+                            sheetId: 'spin',
+                            sheetImage: 'actions/spin_sheet.png',
+                            frames: [],
+                        },
+                    },
+                },
+            },
+        );
+        expect(entries).toEqual({
+            main: '/mascots/users/u1/m1/outfits/o1/slot_rig/character_sheet.png?v=123',
+            actions_0: '/mascots/users/u1/m1/outfits/o1/slot_rig/actions_sheet_0.png?v=123',
+            spin: '/mascots/users/u1/m1/outfits/o1/slot_rig/actions/spin_sheet.png?v=123',
+        });
     });
 });

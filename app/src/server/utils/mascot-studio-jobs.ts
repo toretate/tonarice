@@ -9,7 +9,13 @@ import {
 } from './mascot-studio-service';
 import { APP_ROOT, PYTHON_DIR } from './paths';
 
-export type StudioJobKind = 'generate-base' | 'generate-emotion' | 'generate-action' | 'reextract-emotions' | 'reextract-actions';
+export type StudioJobKind =
+    | 'generate-base'
+    | 'generate-emotion'
+    | 'generate-action'
+    | 'generate-motion-action'
+    | 'reextract-emotions'
+    | 'reextract-actions';
 export type StudioJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export interface StudioJobRecord {
@@ -41,7 +47,7 @@ export type StudioJobRunner = (
 const JOB_ID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_FINISHED_JOBS = 50;
 const FINISHED_JOB_TTL_MS = 60 * 60 * 1000;
-const DEFAULT_JOB_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
 const CANCEL_KILL_GRACE_MS = 5_000;
 
 interface InternalJobEntry {
